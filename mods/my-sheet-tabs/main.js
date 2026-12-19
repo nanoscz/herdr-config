@@ -241,7 +241,8 @@ export default class Tabs extends View {
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
-    const enabled = shared("workspace.panels") ?? ["files", "changes"];
+    // Always offer Files and Changes, whatever the welcome saved in "workspace.panels".
+    const enabled = ["files", "changes"];
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;

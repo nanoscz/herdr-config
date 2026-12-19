@@ -3,7 +3,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 HOME_DIR="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
-FILES=(keys.json settings.json AGENTS.local.md one-dark-colors.md
+FILES=(keys.json settings.json
        layouts/my-layout.json themes/one-dark-pro.json)
 if [ ! -d "$HOME_DIR/mods/my-files" ]; then echo "Configuration not found in $HOME_DIR" >&2; exit 1; fi
 for f in "${FILES[@]}"; do

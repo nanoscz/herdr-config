@@ -12,7 +12,7 @@ if [ ! -d "$HOME_DIR" ]; then
   exit 1
 fi
 
-FILES=(keys.json settings.json AGENTS.local.md one-dark-colors.md
+FILES=(keys.json settings.json
        layouts/my-layout.json themes/one-dark-pro.json)
 for f in "${FILES[@]}"; do
   if [ -e "$HOME_DIR/$f" ]; then mkdir -p "$BACKUP/$(dirname "$f")"; cp "$HOME_DIR/$f" "$BACKUP/$f"; fi

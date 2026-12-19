@@ -99,8 +99,7 @@ git add -A && git commit -m "Update Herdr configuration"
 │   ├── my-sheet-tabs/          tab bar
 │   └── my-sheet-side/          sidebar
 ├── tools/build-material-icons.mjs
-├── AGENTS.local.md             detailed notes for agents editing this configuration
-└── one-dark-colors.md          reference color palette
+└── docs/one-dark-colors.md     reference color palette
 ```
 
 ## Maintenance
@@ -140,7 +139,7 @@ herdr-app check ~/.config/herdr-app/mods/my-files
 
 The mods are clones of the stock `files`, `changes`, `sheet-tabs` and `sheet-side` mods (version 0.1.21, see
 `cloned_from` in each `mod.json`). If a new Herdr release changes them significantly, the clones may need
-to be redone (`herdr-app do mod.clone`) and the changes reapplied; `AGENTS.local.md` describes each one.
+to be redone (`herdr-app do mod.clone`) and the changes reapplied.
 
 `gpui-kit.d.ts`, `herdr.d.ts` and `AGENTS.md` are not stored: Herdr generates them.
 
