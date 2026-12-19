@@ -49,8 +49,15 @@ staging, all available in English or Spanish.
 **Requirements:** Herdr installed and opened at least once (it creates `~/.config/herdr-app`). Optional: the
 `herdr-app` command on your `PATH`, so the script can check the mods and activate the layout and theme.
 
+If you don't have the repo yet, clone it first:
+
 ```bash
-git clone https://github.com/nanoscz/herdr-config.git ~/apps/herdr-config   # if you don't have it yet
+git clone https://github.com/nanoscz/herdr-config.git ~/apps/herdr-config
+```
+
+Then run the installer:
+
+```bash
 cd ~/apps/herdr-config
 ./install.sh
 ```
@@ -77,9 +84,11 @@ any new visible text must be added there in both languages.
 
 After changing the configuration from Herdr (or editing the mods in `~/.config/herdr-app`):
 
+`backup.sh` copies `~/.config/herdr-app` → repo and warns if the copies differ.
+
 ```bash
 cd ~/apps/herdr-config
-./backup.sh                      # copies ~/.config/herdr-app → repo and warns if the copies differ
+./backup.sh
 git add -A && git commit -m "Update Herdr configuration"
 ```
 
@@ -119,10 +128,11 @@ Edit the one in `my-files/`: `install.sh` always copies it to the others, and `b
 ### Icons (Material Icon Theme)
 
 File and folder icons come from the VS Code extension **Material Icon Theme**
-(MIT license, in `mods/my-files/icons/LICENSE.txt`). To regenerate them from the installed extension:
+(MIT license, in `mods/my-files/icons/LICENSE.txt`). To regenerate them from the installed extension
+(the first command updates `mods/my-files/icons` and `material-icons.js` in `~/.config/herdr-app`):
 
 ```bash
-node tools/build-material-icons.mjs   # updates mods/my-files/icons and material-icons.js in ~/.config/herdr-app
+node tools/build-material-icons.mjs
 cp ~/.config/herdr-app/mods/my-files/{icons.js,material-icons.js} ~/.config/herdr-app/mods/my-changes/
 ./backup.sh
 ```
