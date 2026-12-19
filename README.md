@@ -50,7 +50,7 @@ staging, all available in English or Spanish.
 `herdr-app` command on your `PATH`, so the script can check the mods and activate the layout and theme.
 
 ```bash
-git clone <this-repo> ~/apps/herdr-config   # if you don't have it yet
+git clone https://github.com/nanoscz/herdr-config.git ~/apps/herdr-config   # if you don't have it yet
 cd ~/apps/herdr-config
 ./install.sh
 ```
