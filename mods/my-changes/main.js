@@ -1,0 +1,742 @@
+import { View, div, image, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, ScrollHandle } from "gpui-base";
+import { AutoBars } from "./scrollbar.js";
+import { fileIcon, folderIcon } from "./icons.js";
+import { iconButton } from "./ui.js";
+
+// List row height, the same as the Files tree: VS Code's 22px + 20%.
+const ROW = 26;
+import { tr, lang } from "./i18n.js";
+import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, nextCommand, notify, shared, setShared } from "herdr";
+import { CodeEditor } from "./editor.js";
+import { diffLines } from "./diff.js";
+import { highlightFile, supported, ONE_DARK, langOf } from "./highlight.js";
+
+// Code colors for diffs: One Dark Pro exactly, else derived from the theme.
+function codeColors(t) {
+  if (String(t.background).toLowerCase() === "#23272e") return ONE_DARK;
+  return { text: t.foreground, keyword: t.ansi5, string: t.ansi2, comment: t.dim, number: t.ansi3, literal: t.ansi3,
+    func: t.ansi4, type: t.ansi3, variable: t.ansi1, property: t.ansi1, punct: t.foreground, operator: t.ansi6, regex: t.ansi6, escape: t.ansi6 };
+}
+
+// Highlights each hunk twice (old side: context + removed; new side: context + added) so multi-line
+// strings and comments stay right, then hands each diff row its runs.
+function highlightDiff(rows, colors, ext) {
+  let start = 0;
+  const flush = end => {
+    const sides = { old: [], next: [] };
+    for (let i = start; i < end; i++) {
+      const r = rows[i];
+      if (r.kind === " " || r.kind === "-") sides.old.push(i);
+      if (r.kind === " " || r.kind === "+") sides.next.push(i);
+    }
+    for (const idx of [sides.old, sides.next]) {
+      if (!idx.length) continue;
+      const lines = highlightFile(idx.map(i => rows[i].text).join("\n"), ext, colors) ?? [];
+      idx.forEach((i, k) => { if (!rows[i].runs || rows[i].kind !== " " || idx === sides.next) rows[i].runs = lines[k] ?? []; });
+    }
+  };
+  rows.forEach((r, i) => { if (r.kind === "@") { flush(i); start = i + 1; } });
+  flush(rows.length);
+}
+
+// The panels share data in one VM, but their host tasks belong to separate copies.
+const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+
+async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
+  const repo = JSON.stringify([on, root]), now = Date.now();
+  for (const [key, scan] of scans) {
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+  }
+  while (current()) {
+    let scan = scans.get(repo);
+    const pending = scan && !scan.pollAt && !scan.task.is_done();
+    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
+      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
+    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
+      if (!allowInactive && window()?.active === false) return null;
+      const next = {};
+      next.task = cx.spawn(async cx => {
+        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
+        if (!allowInactive && window()?.active === false) return;
+        next.started = Date.now();
+        try {
+          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
+        } catch (error) {
+          next.error = error;
+        } finally {
+          const finished = Date.now(), duration = finished - next.started;
+          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+          next.watchAt = finished + delay;
+          next.pollAt = finished + Math.max(10000, delay);
+          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+        }
+      });
+      scans.set(repo, next);
+      scan = next;
+    }
+    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
+    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    if (!current()) return null;
+    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
+    return scan;
+  }
+  return null;
+}
+
+function location() {
+  const space = spaces().find((s) => s.active), f = focused();
+  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+}
+const key = () => JSON.stringify(location());
+// Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
+// the folder watch would see it, and every refresh would start the next one.
+const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
+
+// Keep room for spacing marks and give wide glyphs at least two columns.
+function displayColumns(text) {
+  let columns = text.length;
+  for (const glyph of text.match(wideGlyph) ?? []) {
+    if (glyph.length === 1) columns++;
+  }
+  return columns;
+}
+
+// The diff was laid out for 11px text: 20px rows, 7px characters.
+const rowHeight = size => Math.round(size * 1.44), charWidth = size => size * 0.64;
+
+// Text draws a tab as nothing: pad each to the next 4-column stop.
+const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+
+// Numbers each diff line once, so a frame only draws the rows on screen.
+function diffRows(lines) {
+  let old = 0, next = 0;
+  return lines.map((line) => {
+    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    if (match) { old = +match[1]; next = +match[2]; return { kind: "@", text: line }; }
+    const kind = line[0];
+    if (kind === "-") return { kind, number: old++, text: untab(line.slice(1)) || " " };
+    if (kind === "+") return { kind, number: next++, text: untab(line.slice(1)) || " " };
+    if (kind === " ") { old++; return { kind, number: next++, text: untab(line.slice(1)) || " " }; }
+    return { kind: "", text: line };
+  });
+}
+
+export default class Changes extends View {
+  init(_props, cx) {
+    this.files = []; this.rows = []; this.longest = 0; this.gutterChars = 4; this.message = ""; this.handle = cx.focus_handle();
+    this.makeInput("");
+    this.refresh(cx);
+    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c === "save") await this.saveEdit(cx); cx.notify(); } });
+    cx.timer.every(500, cx => {
+      if (this.inputLang !== lang() && !this.typing) { this.makeInput(this.message); cx.notify(); }
+      this.refreshIfDue(cx);
+    });
+    // The file list's rounded scrollbar (scrollbar.js): shows while it scrolls, then fades.
+    this.listScroll = ScrollHandle.new(); this.listBars = new AutoBars();
+    cx.timer.every(50, cx => { if (this.listBars.tick(this.listScroll.offset().y)) cx.notify(); });
+  }
+
+  refreshIfDue(cx) {
+    const active = window()?.active !== false, context = this.context;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (!context) return;
+    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
+    if (!active || this.loading || this.busy) return;
+    const now = Date.now();
+    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
+  }
+
+  watch(root, context, cx) {
+    if (context.on || context.watch?.root === root) return;
+    context.watch?.pending?.cancel();
+    const watch = { root };
+    context.watch = watch;
+    cx.spawn(async cx => {
+      try {
+        while (this.context === context && context.watch === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          if (paths.length && context.watch === watch && this.current(context)) {
+            context.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
+          }
+        }
+      } catch {
+        if (context.watch === watch) context.watch = null;
+      }
+    });
+  }
+
+  // One visit to a folder: results from an earlier visit to the same folder are stale too.
+  current(context) {
+    return this.context === context && key() === context.key;
+  }
+
+  refresh(cx, force = false) {
+    const { cwd, on } = location(), next = key();
+    const visiting = next !== this.context?.key;
+    if (visiting) {
+      this.context?.watch?.pending?.cancel();
+      this.context = { key: next, on, dirtyAt: 0 }; this.root = null; this.files = []; this.open = null;
+      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.closed = false; this.limited = false;
+      this.loading = false;
+    }
+    // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
+    const context = this.context;
+    const now = Date.now();
+    if (!cwd) {
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.pollAt = now + 10000;
+      return;
+    }
+    if (this.loading || this.busy) return;
+    if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
+    const request = {
+      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting,
+      urgent: force || visiting || context.catchUp,
+      allowInactive: force || visiting,
+    };
+    context.catchUp = false;
+    context.pollAt = context.watchAt = now + 10000;
+    this.loading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        if (!this.current(context)) return;
+        if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = tr("notGit"); return; }
+        const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        this.watch(root, context, cx);
+        const scan = await repoStatus(root, on, request, cx, () => this.context === context);
+        if (!scan || !this.current(context)) return;
+        const { status, started, pollAt, watchAt } = scan;
+        context.lastStatus = started;
+        context.pollAt = pollAt;
+        context.watchAt = watchAt;
+        // A failed scan still answers the edit that asked for it: retrying at once would spin.
+        if (context.dirtyAt <= started) context.dirtyAt = 0;
+        if (scan.error) throw scan.error;
+        if (status.code !== 0) throw new Error(status.stderr);
+        if (request.urgent && request.after > started) context.catchUp = true;
+        const entries = status.stdout.split("\0").filter(Boolean), shown = entries.slice(0, 1000);
+        const tracked = shown.some(entry => !entry.startsWith("??"));
+        const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
+        const stats = {};
+        // Staged (HEAD → index) and unstaged (index → working tree) counts, kept apart for the two groups.
+        const side = { staged: {}, changes: {} };
+        const results = !tracked ? [] : [["staged", await git(["diff", "--cached", "--numstat", "-z", "--no-renames"])], ["changes", await git(["diff", "--numstat", "-z", "--no-renames"])]];
+        for (const [which, result] of results) {
+          if (result.code !== 0) throw new Error(result.stderr);
+          for (const entry of result.stdout.split("\0")) {
+            const [a, d, ...parts] = entry.split("\t");
+            if (!parts.length) continue;
+            const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
+            side[which][path] = { add: Number(a) || 0, del: Number(d) || 0 };
+            stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+          }
+        }
+        const files = [];
+        for (const entry of shown) {
+          const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
+          const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
+          const s = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
+          const stat = stats[path] ?? { add: 0, del: 0 };
+          // VS Code's two groups: X (index) feeds "Staged Changes", Y (working tree) feeds "Changes".
+          const [X, Y] = xy;
+          const staged = fresh || conflict || X === " " ? null : { status: X === "A" ? "A" : X === "D" ? "D" : "M", ...(side.staged[path] ?? { add: 0, del: 0 }) };
+          const unstaged = fresh ? { status: "U", ...stat } : conflict ? { status: "!", ...stat }
+            : Y === " " ? null : { status: Y === "D" ? "D" : "M", ...(side.changes[path] ?? { add: 0, del: 0 }) };
+          files.push({ path, status: s, fresh, ...stat, staged, unstaged });
+        }
+        if (!this.current(context)) return;
+        this.root = root; this.on = on; this.hasHead = hasHead; this.files = files; this.limited = entries.length > 1000; this.error = null;
+        if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
+        // The first file's diff shows until you pick another.
+        if (!this.open && !this.closed && files.length) { this.open = files[0].path; this.openSec = null; }
+        if (this.open) { // the open file left the group it was opened from: show it from the other one
+          const f = files.find(x => x.path === this.open), sec = this.secOf(f);
+          if (sec !== this.openSec && !(this.edit && this.edit.dirty)) { this.openSec = sec; if (sec === "staged") this.closeEdit(); }
+        }
+        if (this.open) {
+          try { await this.load(this.open, context); }
+          catch { if (this.current(context)) this.setLines([tr("cannotPreviewDiff")]); }
+          if (this.current(context) && !this.hunks && !(this.edit && this.edit.dirty)) this.startEdit(cx);
+        }
+      } catch (e) { if (this.current(context)) this.error = String(e); }
+      finally {
+        if (this.context === context) this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  async load(path, context) {
+    const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
+    if (!file) return;
+    let lines;
+    if (file.fresh || (!this.hasHead && file.status === "A")) {
+      const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+      if (text === null) lines = [tr("cannotPreviewFile")];
+      else if (text.includes("\0")) lines = ["Binary file · no text diff"];
+      else {
+        file.add = countLines(text);
+        lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
+      }
+    } else {
+      const r = await exec("git", [...READ, "diff", ...(this.openSec === "staged" ? ["--cached"] : this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
+      if (r.code !== 0) throw new Error(r.stderr);
+      const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
+      lines = first < 0 ? [file.binary ? tr("binaryChanged") : tr("noTextDiff")] : all.slice(first);
+    }
+    if (this.current(context) && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+    // Highlight both whole files, so a hunk that starts inside a tag, string or comment keeps its colors.
+    const ext = langOf(path);
+    if (this.colors && supported(ext) && this.open === path && (file.add + file.del) < 2000) {
+      const next = this.openSec === "staged"
+        ? await exec("git", [...READ, "show", `:./${path}`], { cwd: root, on }).then(r => r.code === 0 ? r.stdout : null, () => null)
+        : await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+      let old = "";
+      if (this.hasHead && !file.fresh) {
+        const r = await exec("git", [...READ, "show", `HEAD:./${path}`], { cwd: root, on }).catch(() => null);
+        old = r?.code === 0 ? r.stdout : "";
+      }
+      if (!this.current(context) || this.open !== path || next === null) return;
+      if (next.length > 30000 || old.length > 30000) return;   // too big to highlight whole: keep the per-hunk colors
+      const C = this.colors, hNew = highlightFile(next, ext, C), hOld = highlightFile(old, ext, C);
+      for (const row of this.rows) {
+        if (row.number === undefined) continue;
+        const runs = (row.kind === "-" ? hOld : hNew)?.[row.number - 1];
+        if (runs && runs.map(([x]) => x).join("") === row.text) row.runs = runs;   // only when the text matches
+      }
+    }
+  }
+
+  setLines(lines) {
+    this.rows = diffRows(lines);
+    const ext = langOf(this.open ?? "");
+    this.colors = null;
+    if (supported(ext)) { this.colors = codeColors(theme()); highlightDiff(this.rows, this.colors, ext); }
+    this.longest = Math.max(0, ...this.rows.map(row => displayColumns(row.text)));
+    this.gutterChars = Math.max(4, String(Math.max(0, ...this.rows.map(row => row.number ?? 0))).length);
+  }
+
+  // ---------- editing the open file, with the diff drawn around it (like VS Code's inline diff editor)
+  editColors() {
+    const C = this.colors ?? codeColors(theme());
+    return { ...C, selection: "#3d4555", lineHighlight: "#2c313a", cursor: "#528bff", added: "#2a4a42", removed: "#4b1d22" };
+  }
+
+  closeEdit() {
+    if (!this.edit) return;
+    if (this.edit.dirty) notify({ title: tr("unsavedDiscarded"), body: this.edit.path });
+    this.edit.ed.release(); this.edit = null;
+  }
+
+  startEdit(cx) {
+    const path = this.open, file = this.files.find(f => f.path === path), root = this.root, on = this.on, context = this.context;
+    if (!path || !file || on) return;
+    if (file.status === "D" || file.status === "U") return;
+    if (this.openSec === "staged") return; // the staged view is a read-only diff, as in VS Code
+    this.editTried = path;
+    cx.spawn(async cx => {
+      const disk = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+      if (disk === null || disk.includes("\0") || disk.length > 2000000) return;
+      // The diff is drawn against the index (what is staged), as VS Code does: staging a block
+      // makes it leave the diff. A file that isn't in the index compares with nothing.
+      const r = await exec("git", [...READ, "show", `:./${path}`], { cwd: root, on }).catch(() => null);
+      const old = r?.code === 0 ? r.stdout : "";
+      if (!this.current(context) || this.open !== path) return;
+      const same = this.edit && this.edit.path === path;
+      if (same && this.edit.base !== old) this.edit.setBase(old); // staged elsewhere: redraw the diff
+      if (same && (this.edit.disk === disk || this.edit.dirty)) { cx.notify(); return; } // nothing new on disk
+      const keep = same ? { cursor: this.edit.ed.cursor } : null;
+      const lang = langOf(path, disk);
+      const edit = { path, disk, dirty: false };
+      edit.setBase = text => {
+        const C = this.editColors();
+        edit.base = text;
+        edit.crlf = /\r\n/.test(text);
+        edit.oldLines = text === "" ? [] : text.replace(/\r\n?/g, "\n").split("\n");
+        const runs = text.length <= 30000 ? (highlightFile(text, lang, C) ?? []) : [];
+        edit.runsOf = i => runs[i] ?? [[edit.oldLines[i] ?? "", C.text]];
+        if (edit.ed) { edit.ed.decoVersion = -1; edit.ed.view = null; }
+      };
+      edit.setBase(old);
+      edit.ed = new CodeEditor(disk, {
+        ext: lang,
+        onChange: () => { edit.dirty = edit.ed.value() !== edit.disk; },
+        decorate: lines => {
+          const d = diffLines(edit.oldLines, lines);
+          if (!d) return { added: new Set(), removed: new Map() };
+          const removed = new Map();
+          for (const [j, list] of d.removed) removed.set(j, list.map(edit.runsOf));
+          return { added: d.added, removed };
+        },
+        hunkActions: [
+          { icon: "mods/my-files/undo.svg", tip: tr("revertBlock"), run: h => edit.ed.replaceLines(h.newStart, h.newEnd, edit.oldLines.slice(h.oldStart, h.oldEnd)) },
+          { icon: "mods/workspace-chrome/plus.svg", tip: tr("stageBlock"), run: (h, cx) => this.stageBlock(edit, h, cx) },
+        ],
+      }, cx);
+      if (keep) { this.edit.ed.release(); this.edit = null; }
+      this.closeEdit();
+      this.edit = edit;
+      if (keep) { edit.ed.cursor = { line: Math.min(keep.cursor.line, edit.ed.lines.length - 1), col: 0 }; edit.ed.layout(); edit.ed.focus.focus(); cx.notify(); return; }
+      // Start at the first change.
+      const view = edit.ed.layout();
+      if (view) {
+        const first = view.rows.findIndex(r => r.line === undefined || edit.ed.deco.added.has(r.line));
+        if (first > 0) {
+          const row = view.rows[first];
+          if (row.line !== undefined) edit.ed.cursor = { line: row.line, col: 0 };
+          else { const next = view.rows.slice(first).find(r => r.line !== undefined); if (next) edit.ed.cursor = { line: next.line, col: 0 }; }
+          edit.firstChange = first;
+        }
+      }
+      edit.ed.focus.focus();
+      cx.notify();
+      // The list must be drawn once before it can scroll.
+      if (edit.firstChange !== undefined) { await cx.sleep(60); if (this.edit === edit) { edit.ed.scroll.scroll_to_item(edit.firstChange, "center"); cx.notify(); } }
+    });
+  }
+
+  // Stages one block: the index gets its text with only this block of the buffer applied.
+  stageBlock(edit, h, cx) {
+    const root = this.root, on = this.on, path = edit.path;
+    const next = [...edit.oldLines.slice(0, h.oldStart), ...edit.ed.lines.slice(h.newStart, h.newEnd), ...edit.oldLines.slice(h.oldEnd)];
+    const text = next.join(edit.crlf ? "\r\n" : "\n");
+    cx.spawn(async cx => {
+      let tmp = null;
+      const git = async args => {
+        const r = await exec("git", args, { cwd: root, on });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        return r.stdout.trim();
+      };
+      try {
+        tmp = (await exec("mktemp", [], { on })).stdout.trim();
+        await writeTextFile(tmp, text, ""); // mktemp made it empty
+        const sha = await git(["hash-object", "-w", `--path=${path}`, tmp]);
+        const listed = await git(["ls-files", "-s", "--", path]);
+        const mode = listed.split(/\s/)[0] || "100644";
+        await git(["update-index", "--add", "--cacheinfo", `${mode},${sha},${path}`]);
+        if (this.edit === edit) edit.setBase(text);
+        this.refresh(cx, true);
+      } catch (e) {
+        notify({ title: tr("couldNotStage"), body: `${path}: ${String(e)}` });
+      } finally {
+        if (tmp) await exec("rm", ["-f", tmp], { on }).catch(() => null);
+        cx.notify();
+      }
+    });
+  }
+
+  async saveEdit(cx) {
+    const edit = this.edit;
+    if (!edit || !edit.dirty || edit.saving) return;
+    const text = edit.ed.value();
+    edit.saving = true; cx.notify();
+    try {
+      await writeTextFile(`${this.root}/${edit.path}`, text, edit.disk);
+      edit.disk = text; edit.dirty = false;
+      this.refresh(cx, true);
+    } catch (e) {
+      notify({ title: tr("couldNotSave"), body: `${edit.path}: ${String(e)}` });
+    } finally { edit.saving = false; cx.notify(); }
+  }
+
+  // The mouse's back / forward buttons and the ← / → buttons step through the changed files in list
+  // order: the previous / next file (from none open: the last / first).
+  go(path, cx) { this.pick(path, cx); }
+  step(dir, cx) {
+    const n = this.files.length;
+    if (!n) return;
+    const order = this.tree().order;
+    const at = order.findIndex(o => o.f.path === this.open);
+    const next = at < 0 ? (dir > 0 ? 0 : n - 1) : at + dir;
+    if (next < 0 || next >= n) return;
+    const { f: { path }, sec } = order[next];
+    for (const d of [...(this.collapsed ?? [])]) if (d === `#${sec}` || path.startsWith(d.slice(sec.length + 1) + "/") && d.startsWith(`${sec}:`)) this.collapsed.delete(d); // unfold it
+    this.open = null; this.openSec = sec; this.pick(path, cx);
+    const row = this.tree().rows.findIndex(r => !r.head && !r.dir && r.sec === sec && r.f.path === path);
+    if (row >= 0) this.listScroll?.scroll_to_item(row); // keep it in view
+    cx?.notify();
+  }
+  goBack(cx) { this.step(-1, cx); }
+  goForward(cx) { this.step(1, cx); }
+
+  pick(path, cx) {
+    this.closeEdit();
+    this.open = this.open === path ? null : path; this.setLines([]); this.note = null;
+    this.closed = !this.open;
+    const context = this.context;
+    if (this.open) cx.spawn(async (cx) => {
+      try { await this.load(path, context); }
+      catch (e) { if (this.current(context) && this.open === path) this.note = tr("cannotPreviewDiffError", { error: e }); }
+      if (this.current(context) && this.open === path && !this.hunks) this.startEdit(cx);
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  commit(cx) {
+    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
+    const root = this.root, on = this.on, context = this.context, message = this.message.trim();
+    this.busy = true; this.note = null;
+    cx.spawn(async (cx) => {
+      try {
+        // Like VS Code: with something staged, commit just that; with nothing staged, commit everything.
+        const staged = await exec("git", ["diff", "--cached", "--quiet"], { cwd: root, on });
+        const steps = staged.code === 1 ? [["commit", "-m", message]] : [["add", "-A"], ["commit", "-m", message]];
+        for (const args of steps) {
+          const r = await exec("git", args, { cwd: root, on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        }
+        if (this.current(context)) { this.message = ""; this.input.set_value(""); }
+      } catch (e) { if (this.current(context)) this.note = tr("commitFailed", { error: e }); }
+      finally { this.busy = false; this.refresh(cx, true); cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 2; }
+
+  diffRow({ kind, number, text, runs }, t, size) {
+    const height = rowHeight(size), C = this.colors;
+    if (kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    // VS Code's diff look: whole-line red/green backgrounds and a +/− mark after the line number.
+    const bg = kind === "+" ? (C ? "#2a4a42" : t.ansi2 + "18") : kind === "-" ? (C ? "#4b1d22" : t.ansi1 + "18") : null;
+    return h_flex().w_full().h(height).flex_none().gap(6).when(Boolean(bg), (e) => e.bg(bg))
+      .child(div().w(this.gutter(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : kind === "-" ? "−" : String(number)))
+      .child(div().w(10).flex_none().text_color(t.dim).child(kind === "+" ? "+" : ""))
+      .child(C && runs
+        ? h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_color(C.text).children(runs.map(([x, col]) => div().flex_none().text_color(col).child(x)))
+        : div().flex_1().min_w(0).truncate().child(text));
+  }
+
+  // Puts list row `row` at the top ("smallest scroll" reveals: aim at the far edge when going down).
+  // The changed files as a tree, like VS Code's "View as Tree": folders first, then files, by name;
+  // a folder holding only one folder is joined with it ("src/app/core"). Returns the visible rows and
+  // every file in tree order (for stepping with back / forward).
+  // "list" (default) or "tree", remembered across restarts.
+  asTree() { return shared("changes.view") === "tree"; }
+
+  // The group a file is shown from when nothing says otherwise: "Changes" first, like VS Code.
+  secOf(f) { return !f ? null : f.unstaged ? "changes" : f.staged ? "staged" : null; }
+
+  groups() {
+    const staged = this.files.filter(f => f.staged), changes = this.files.filter(f => f.unstaged), out = [];
+    if (staged.length) out.push({ key: "staged", label: tr("stagedChanges"), files: staged });
+    if (changes.length) out.push({ key: "changes", label: tr("changesGroup"), files: changes });
+    return out;
+  }
+
+  // The visible rows (group headers, folders, files) and every file in display order ({ f, sec }),
+  // for stepping with back / forward.
+  tree() {
+    const rows = [], order = [], seen = new Set();
+    for (const g of this.groups()) {
+      const open = !this.collapsed?.has(`#${g.key}`);
+      rows.push({ head: true, g, open });
+      const sub = this.asTree() ? this.treeRows(g.files, g.key) : { rows: g.files.map(f => ({ dir: false, f, depth: 0, list: true })), order: g.files };
+      for (const r of sub.rows) { r.sec = g.key; if (!r.dir) r.st = g.key === "staged" ? r.f.staged : r.f.unstaged; if (open) rows.push(r); }
+      for (const f of sub.order) if (!seen.has(f.path)) { seen.add(f.path); order.push({ f, sec: g.key }); }
+    }
+    return { rows, order };
+  }
+
+  // One group as a tree: folders first, then files, by name; a folder holding only one folder is
+  // joined with it ("src/app/core"), like VS Code's "View as Tree".
+  treeRows(files, sec) {
+    const root = { dirs: new Map(), files: [] };
+    for (const f of files) {
+      const parts = f.path.split("/"); parts.pop();
+      let node = root;
+      for (const p of parts) { if (!node.dirs.has(p)) node.dirs.set(p, { dirs: new Map(), files: [] }); node = node.dirs.get(p); }
+      node.files.push(f);
+    }
+    const rows = [], order = [];
+    const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+    const walk = (node, prefix, depth, visible) => {
+      for (const name of [...node.dirs.keys()].sort(byName)) {
+        let child = node.dirs.get(name), label = name, path = prefix ? `${prefix}/${name}` : name;
+        while (child.files.length === 0 && child.dirs.size === 1) { // compact a chain of single folders
+          const [k, v] = [...child.dirs][0];
+          label += `/${k}`; path += `/${k}`; child = v;
+        }
+        const key = `${sec}:${path}`, open = !this.collapsed?.has(key);
+        if (visible) rows.push({ dir: true, path, key, label, last: label.split("/").pop(), depth, open });
+        walk(child, path, depth + 1, visible && open);
+      }
+      for (const f of [...node.files].sort((a, b) => byName(a.path.split("/").pop(), b.path.split("/").pop()))) {
+        order.push(f);
+        if (visible) rows.push({ dir: false, f, depth });
+      }
+    };
+    walk(root, "", 0, true);
+    return { rows, order };
+  }
+
+  toggleDir(key, cx) {
+    this.collapsed ??= new Set();
+    this.collapsed.has(key) ? this.collapsed.delete(key) : this.collapsed.add(key);
+    cx.notify();
+  }
+
+  // Opens a file from one group (the same file can be in both).
+  goSec(path, sec, cx) {
+    if (this.open === path && this.openSec !== sec) this.open = null;
+    this.openSec = sec;
+    this.pick(path, cx);
+  }
+
+  // Runs one git command on the repository, then reloads the list.
+  gitRun(args, cx) {
+    const root = this.root, on = this.on;
+    if (!root) return;
+    cx.spawn(async cx => {
+      const r = await exec("git", args, { cwd: root, on }).catch(e => ({ code: 1, stderr: String(e) }));
+      if (r.code !== 0) notify({ title: tr("gitFailed"), body: (r.stderr || r.stdout || "").trim() });
+      this.refresh(cx, true); cx.notify();
+    });
+  }
+  stageFile(path, cx) { this.gitRun(["add", "--", path], cx); }
+  unstageFile(path, cx) { this.gitRun(this.hasHead ? ["restore", "--staged", "--", path] : ["rm", "--cached", "-q", "--", path], cx); }
+  stageAll(cx) { this.gitRun(["add", "-A"], cx); }
+  unstageAll(cx) { this.gitRun(this.hasHead ? ["reset", "-q"] : ["rm", "-r", "--cached", "-q", "."], cx); }
+
+  // A small square button inside a row; it does not open or fold the row.
+  rowAction(id, icon, tip, t, run) { return iconButton(id, icon === "+" ? "mods/workspace-chrome/plus.svg" : "mods/workspace-chrome/minus.svg", tip, t, run); }
+
+
+  listRow(r, t) {
+    if (r.head) {
+      const g = r.g, staged = g.key === "staged";
+      return h_flex().id(`change-head-${g.key}`).h(ROW).flex_none().px(4).gap(6).items_center().rounded(4).cursor_pointer()
+        .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.toggleDir(`#${g.key}`, cx))
+        .child(svg(`mods/my-files/chevron-${r.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(g.label))
+        .child(staged ? this.rowAction(`unstage-all`, "−", tr("unstageAll"), t, cx => this.unstageAll(cx))
+          : this.rowAction(`stage-all`, "+", tr("stageAll"), t, cx => this.stageAll(cx)))
+        .child(div().px(6).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(g.files.length)));
+    }
+    const pad = 8 + r.depth * 16;
+    if (r.dir) return h_flex().id(`change-dir-${r.key}`).h(ROW).flex_none().pl(pad).pr(8).gap(6).items_center().rounded(4).cursor_pointer()
+      .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.toggleDir(r.key, cx))
+      .child(svg(`mods/my-files/chevron-${r.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+      .child(image(folderIcon(r.last, r.open)).size(16).flex_none())
+      .child(div().flex_1().min_w(0).truncate().child(r.label));
+    const f = r.f, st = r.st, name = f.path.split("/").pop(), staged = r.sec === "staged";
+    const selected = this.open === f.path && (this.openSec ?? this.secOf(f)) === r.sec;
+    return h_flex().id(`change-${r.sec}-${f.path}`).h(ROW).flex_none().pl(pad + (r.list ? 0 : 18)).pr(8).gap(6).items_center().rounded(4).cursor_pointer()
+      .when(selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.goSec(f.path, r.sec, cx))
+      .child(image(fileIcon(name)).size(16).flex_none())
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+        .child(div().flex_none().max_w(260).truncate().when(st.status === "D", e => e.line_through()).child(name))
+        .when(Boolean(r.list), el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(f.path.split("/").slice(0, -1).join("/")))))
+      .when(st.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${st.add}`)))
+      .when(st.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${st.del}`)))
+      .child(staged ? this.rowAction(`unstage-${f.path}`, "−", tr("unstageFile"), t, cx => this.unstageFile(f.path, cx))
+        : this.rowAction(`stage-${f.path}`, "+", tr("stageFile"), t, cx => this.stageFile(f.path, cx)))
+      .child(div().w(12).flex_none().text_right().text_size(11).text_color(st.status === "A" || st.status === "U" ? t.ansi2 : st.status === "D" || st.status === "!" ? t.ansi1 : t.blocked).child(st.status));
+  }
+
+  listToRow(row) {
+    const h = this.listScroll.viewport_size().height, visible = Math.max(1, Math.floor(h / ROW));
+    const top = Math.floor(this.listScroll.offset().y / ROW), n = this.listCount ?? this.files.length;
+    row = Math.max(0, Math.min(n - 1, row));
+    if (row > top) this.listScroll.scroll_to_item(Math.min(n - 1, row + visible - 1));
+    else if (row < top) this.listScroll.scroll_to_item(row);
+  }
+
+  listBar(t) {
+    const vp = this.listScroll.viewport_size(), cs = this.listScroll.content_size(), off = this.listScroll.offset().y;
+    const page = Math.max(1, Math.floor(vp.height / ROW) - 1);
+    return [this.listBars.bar("changes-vbar", "y", t, {
+      length: vp.height, view: vp.height, content: cs.height, offset: off,
+      onTo: y => this.listToRow(Math.round((y - 6) / ROW)),
+      onPage: dir => this.listToRow(Math.floor(off / ROW) + dir * page),
+    })].filter(Boolean);
+  }
+
+  // The commit box. Its placeholder is fixed when made, so it is made again when the language changes.
+  makeInput(value) {
+    this.input?.release();
+    this.inputLang = lang();
+    this.input = InputState.new({ placeholder: tr("commitMessage"), value });
+    this.input.on("change", (_e, cx) => {
+      const hadMessage = Boolean(this.message.trim());
+      this.message = this.input.value();
+      if (hadMessage !== Boolean(this.message.trim())) cx.notify();
+    });
+    this.input.on("submit", (_e, cx) => this.commit(cx));
+    this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+  }
+
+  render(cx) {
+    if (key() !== this.context?.key) this.refresh(cx);
+    else this.refreshIfDue(cx);
+    const t = theme(), size = settings().font_size, add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
+    const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
+    if (this.edit && this.edit.path !== this.open && !this.edit.dirty) { this.edit.ed.release(); this.edit = null; }
+    const bare = props()?.bare === true;
+    const listRows = this.tree().rows; this.listCount = listRows.length;
+    return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      // Mouse buttons are swapped on purpose: back opens the next file, forward the previous one.
+      .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.goForward(cx); })
+      .on_mouse_down("forward", (_e, cx) => { cx.stop_propagation(); this.goBack(cx); })
+      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+      })
+      .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
+        .when(bare, el => el.text_size(12.5))
+        .when(!bare, el => el.border_b(1).border_color(t.border))
+        .when(this.files.length > 1 || (this.files.length === 1 && !this.open), el => {
+          const at = this.tree().order.findIndex(o => o.f.path === this.open);
+          const canBack = at !== 0, canFwd = at < 0 || at < this.files.length - 1;
+          return el.child(h_flex().gap(2)
+            .child(iconButton("changes-back", "arrow-left", tr("prevFile"), t, cx => this.goBack(cx), canBack))
+            .child(iconButton("changes-forward", "arrow-right", tr("nextFile"), t, cx => this.goForward(cx), canFwd)));
+        })
+        .child((bare ? div().font_medium() : div().font_semibold()).child(tr("changes")))
+        .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(tr("nFiles", { n: this.files.length })))
+        .child(iconButton("changes-view", this.asTree() ? "list" : "list-tree", this.asTree() ? tr("viewAsList") : tr("viewAsTree"), t,
+          cx => { setShared("changes.view", this.asTree() ? "list" : "tree"); cx.notify(); }))
+        .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
+      // overflow_y_scrollbar() wraps the list, so its flex sizing never reached the panel's layout.
+      .child(div().flex_1().min_h(44).max_h(listRows.length * ROW + 12).relative().border_b(1).border_color(t.border)
+        .on_mouse_move((e, cx) => { if (this.listBars.mouseMove(e)) cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => { if (this.listBars.mouseUp()) cx.notify(); })
+        .child(v_flex().id("changes-list").absolute().inset_0().overflow_y_scroll().track_scroll(this.listScroll).p(6).children(listRows.map(r => this.listRow(r, t))).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? tr("loadingChanges") : this.root ? tr("noChanges") : tr("noFolder"))))))
+        .children(this.listBar(t)))
+      .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(tr("changesLimited"))))
+      .when(Boolean(this.open) && !this.on, el => el.child(h_flex().flex_none().h(30).px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(12)
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child((this.edit?.dirty ? "● " : "") + (this.open ?? "")))
+        .when(Boolean(this.edit?.dirty), el => el.child(div().id("changes-save").px(8).py(1).rounded(6).cursor_pointer().bg(t.hover)
+          .on_click((_e, cx) => { this.saveEdit(cx); }).child(this.edit?.saving ? tr("saving") : tr("save"))))
+        .when(this.openSec === "staged", el => el.child(div().px(8).py(1).text_color(t.dim).child(tr("stagedReadOnly"))))
+        .when(this.openSec !== "staged", el => el.child(div().id("changes-edit").px(8).py(1).rounded(6).cursor_pointer().hover(s => s.bg(t.hover)).text_color(t.muted)
+          .on_click((_e, cx) => { this.hunks = !this.hunks; if (this.hunks) this.closeEdit(); else this.startEdit(cx); cx.notify(); })
+          .child(this.hunks ? tr("fullFile") : tr("changesOnly"))))))
+      .when(Boolean(this.edit) && this.edit?.path === this.open, el => el.child(v_flex().flex_1().min_h(0)
+        .child(this.edit.ed.render(t, { font_family: settings().font_family ?? "JetBrains Mono", font_size: size }, this.editColors(), new Set(), { onSave: cx => this.saveEdit(cx) }))))
+      .when(!(this.edit && this.edit.path === this.open), el => el.child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+        .child(div().id("changes-diff-x").size_full().overflow_x_scrollbar()
+          .child(div().w_full().min_w(Math.max(300, this.longest * charWidth(size) + this.gutter(size) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
+            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
+        .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
+        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))))
+      .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
+      .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
+        .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
+        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? tr("committing") : tr("commit"))));
+  }
+}

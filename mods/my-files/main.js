@@ -1,0 +1,816 @@
+// A lazy file browser for the focused pane's folder, with bounded read-only previews.
+import { View, div, svg, image, uniform_list } from "gpui-kit";
+import { CodeEditor } from "./editor.js";
+import { highlight, JS_EXTS, ONE_DARK, declaredFunctions, importedNames, supported, langOf } from "./highlight.js";
+import { v_flex, h_flex, Editor, EditorState, Scrollbar, ScrollHandle, InputState, Input } from "gpui-base";
+import { AutoBars } from "./scrollbar.js";
+import { fileIcon, folderIcon } from "./icons.js";
+import { iconButton } from "./ui.js";
+
+// Tree row height: VS Code's explorer (22px) + 20%.
+const ROW = 26;
+import { tr, lang } from "./i18n.js";
+import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, nextCommand, notify, run, shared, setShared } from "herdr";
+
+// The panels share data in one VM, but their host tasks belong to separate copies.
+const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+
+async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
+  const repo = JSON.stringify([on, root]), now = Date.now();
+  for (const [key, scan] of scans) {
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+  }
+  while (current()) {
+    let scan = scans.get(repo);
+    const pending = scan && !scan.pollAt && !scan.task.is_done();
+    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
+      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
+    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
+      if (!allowInactive && window()?.active === false) return null;
+      const next = {};
+      next.task = cx.spawn(async cx => {
+        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
+        if (!allowInactive && window()?.active === false) return;
+        next.started = Date.now();
+        try {
+          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
+        } catch (error) {
+          next.error = error;
+        } finally {
+          const finished = Date.now(), duration = finished - next.started;
+          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+          next.watchAt = finished + delay;
+          next.pollAt = finished + Math.max(10000, delay);
+          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+        }
+      });
+      scans.set(repo, next);
+      scan = next;
+    }
+    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
+    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    if (!current()) return null;
+    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
+    return scan;
+  }
+  return null;
+}
+
+function location() {
+  const space = spaces().find(s => s.active), f = focused();
+  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
+}
+const key = () => JSON.stringify(location());
+const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
+// Atom One Dark–style mapping from the active theme's colors.
+// Exact token colors for themes whose background matches (VS Code palettes).
+const PALETTES = {
+  // One Dark Pro Darker (VS Code, zhuangtongfa.material-theme) → themes/one-dark.json
+  "#23272e": {
+    keyword: "#c678dd", string: "#98c379", "string.escape": "#56b6c2", comment: "#7f848e",
+    function: "#61afef", type: "#e5c07b", number: "#d19a66", boolean: "#d19a66",
+    constant: "#e5c07b", variable: "#e5c07b", property: "#e06c75", member: "#e06c75", operator: "#abb2bf",
+    punctuation: "#abb2bf", tag: "#e06c75", attribute: "#d19a66",
+    heading: "#e06c75", strong: "#d19a66", emphasis: "#c678dd", code: "#98c379",
+    quote: "#7f848e", list: "#e06c75", link: "#61afef",
+  },
+};
+function syntaxColors(t) {
+  const exact = PALETTES[String(t.background).toLowerCase()];
+  if (exact) return exact;
+  return { keyword: t.ansi5, string: t.ansi2, "string.escape": t.ansi6, comment: t.dim, function: t.ansi4,
+    type: t.ansi3, number: t.ansi3, boolean: t.ansi3, constant: t.ansi3, variable: t.ansi1, property: t.ansi1,
+    operator: t.ansi6, punctuation: t.foreground, tag: t.ansi1, attribute: t.ansi3,
+    heading: t.ansi1, strong: t.ansi3, emphasis: t.ansi5, code: t.ansi2, quote: t.dim, list: t.ansi1, link: t.ansi4 };
+}
+const themeKey = () => { const t = theme(); return [t.background, t.foreground, t.ansi1, t.ansi4, t.ansi5].join(); };
+// The project's files: git's list (tracked + untracked, not ignored), or every file but .git / node_modules.
+async function listFiles(root, on) {
+  const git = await exec("git", ["-c", "core.quotepath=off", "ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, on, timeout: 15000 }).catch(() => null);
+  if (git?.code === 0) return git.stdout.split("\0").filter(Boolean);
+  const find = await exec("find", [".", "-type", "f", "-not", "-path", "*/.git/*", "-not", "-path", "*/node_modules/*"], { cwd: root, on, timeout: 15000 }).catch(() => null);
+  return (find?.stdout ?? "").split("\n").filter(Boolean).map(p => p.replace(/^\.\//, ""));
+}
+const PER_FOLDER = 500, TOTAL = 5000;
+
+async function directory(path, on) {
+  const windowsDirectory = async () => {
+    // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
+    // Links keep directory attributes even when dangling; check their target.
+    // Other reparse points (OneDrive's folders) have no LinkType and are folders.
+    // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
+    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+    if (r.code !== 0) throw new Error(r.stderr || tr("cannotListFolder"));
+    const result = JSON.parse(r.stdout || "[]");
+    return Array.isArray(result) ? result : [result];
+  };
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
+  const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
+  let r;
+  try { r = await exec("sh", ["-c", script, "files", path], { on }); }
+  catch (e) {
+    if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(r.stderr || tr("cannotListFolder"));
+  const fields = r.stdout.split("\0"), out = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
+  return out;
+}
+
+export default class Files extends View {
+  init(_props, cx) {
+    this.saved = new Map();
+    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
+    this.refresh(cx);
+    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c === "save") await this.save(cx); if (c === "search") this.focusSearch(cx); cx.notify(); } });
+    cx.timer.every(500, cx => this.refreshIfDue(cx));
+    // The file list's own rounded scrollbar: show it while it scrolls, then fade it.
+    this.treeScroll = ScrollHandle.new(); this.treeBars = new AutoBars(); this.treeCount = 0;
+    cx.timer.every(50, cx => { if (!this.file && this.treeBars.tick(this.treeScroll.offset().y)) cx.notify(); });
+    // File search (like VS Code's quick open, inside the panel).
+    this.query = ""; this.hits = []; this.hit = 0; this.hitScroll = ScrollHandle.new();
+    this.makeSearch("");
+    cx.timer.every(500, cx => { if (this.searchLang !== lang() && !this.searching) { this.makeSearch(this.query); cx.notify(); } });
+  }
+
+  // ---------- file search
+  makeSearch(value) {
+    this.search?.release();
+    this.searchLang = lang();
+    this.search = InputState.new({ placeholder: tr("searchFiles"), value });
+    this.search.on("change", (_e, cx) => { this.setQuery(this.search.value(), cx); });
+    this.search.on("submit", (_e, cx) => this.openHit(this.hit, cx));
+    this.search.on("focus", (_e, cx) => { this.searching = true; cx.notify(); });
+    this.search.on("blur", (_e, cx) => { this.searching = false; cx.notify(); });
+  }
+
+  setQuery(q, cx) {
+    const was = this.query;
+    this.query = q;
+    if (!q.trim()) { this.hits = []; cx.notify(); return; }
+    // The file list is read when a search starts (and again if the folder changed).
+    if (!was.trim() || this.allRoot !== this.root) this.loadAll(cx);
+    this.match(); cx.notify();
+  }
+
+  loadAll(cx) {
+    const root = this.root, on = this.on;
+    if (!root) return;
+    this.allRoot = root; this.allLoading = true;
+    cx.spawn(async cx => {
+      const list = await listFiles(root, on);
+      if (this.allRoot !== root) return;
+      this.all = list.slice(0, 200000); this.allLoading = false;
+      this.match(); cx.notify();
+    });
+  }
+
+  // Ranks paths like a quick open: the name containing the query beats the folder containing it,
+  // which beats the letters merely appearing in order. Space-separated words must all match.
+  match() {
+    const words = this.query.toLowerCase().split(/\s+/).filter(Boolean), out = [];
+    if (!words.length || !this.all) { this.hits = []; return; }
+    const inOrder = (text, w) => { let i = 0; for (const ch of text) if (ch === w[i]) i++; return i === w.length; };
+    for (const path of this.all) {
+      const lower = path.toLowerCase(), name = lower.slice(lower.lastIndexOf("/") + 1);
+      let score = 0, ok = true;
+      for (const w of words) {
+        const n = name.indexOf(w), p = lower.indexOf(w);
+        if (n === 0) score += 1000; else if (n > 0) score += 700 - Math.min(n, 100);
+        else if (p >= 0) score += 300 - Math.min(p, 100) / 2;
+        else if (inOrder(name, w)) score += 150; // letters in order count in the name only: across a whole path they match nearly anything
+        else { ok = false; break; }
+      }
+      if (ok) out.push([score - path.length / 100, path]);
+    }
+    out.sort((a, b) => b[0] - a[0]);
+    this.hits = out.slice(0, 2000).map(x => x[1]);
+    this.hit = 0;
+  }
+
+  // The my-files.search command: shows the Files tree and puts the keyboard in the search.
+  focusSearch(cx) {
+    run("layout.show", { id: "panel" });
+    run("layout.select", { stack: "panel-body", child: "files" });
+    if (this.file) this.go(null, cx);
+    this.search.focus(); cx.notify();
+  }
+  // With a file open the header shows its path as a breadcrumb (like VS Code): a folder opens the
+  // tree there, the file name stays put.
+  breadcrumb(t) {
+    const parts = this.file.split("/"), name = (this.dirty ? "● " : "") + parts.pop();
+    const sep = () => svg("mods/my-files/chevron-right.svg").size(11).flex_none().text_color(t.dim);
+    // Fit by estimate (proportional text ≈ 7px a character at 12.5px): keep the folders nearest the file,
+    // fold the leading ones into "…" (which opens the deepest of them), like VS Code.
+    const room = (this.crumbW ?? 400) - 4, folderW = p => p.length * 7 + 6 + 13, nameW = name.length * 7 + 27;
+    let used = nameW, first = parts.length;
+    while (first > 0 && used + folderW(parts[first - 1]) + (first > 1 ? 30 : 0) <= room) { used += folderW(parts[first - 1]); first--; }
+    const crumb = (label, path, tip) => div().id(`crumb-${path}`).flex_none().px(3).rounded(4).cursor_pointer().text_color(t.muted)
+      .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+      .on_click((_e, cx) => this.revealFolder(path, cx)).child(label);
+    const out = [];
+    if (first > 0) out.push(div().id("crumb-more").flex_none().px(3).rounded(4).cursor_pointer().text_color(this.crumbMenu ? t.foreground : t.muted)
+      .when(Boolean(this.crumbMenu), d => d.bg(t.hover)).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tr("fullPath"))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { this.crumbMenu = !this.crumbMenu; cx.notify(); }).child("…"), sep());
+    for (let k = first; k < parts.length; k++) { const path = parts.slice(0, k + 1).join("/"); out.push(crumb(parts[k], path, path), sep()); }
+    out.push(h_flex().flex_1().min_w(0).gap(5).items_center().px(3)
+      .child(image(fileIcon(parts.length ? this.file.split("/").pop() : this.file)).size(14).flex_none())
+      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(name)));
+    return h_flex().id("files-crumbs").flex_1().min_w(0).gap(2).items_center().overflow_hidden().text_size(12.5)
+      .on_size_change((size, cx) => { const w = size.width / settings().zoom; if (Math.abs(w - (this.crumbW ?? 0)) > 1) { this.crumbW = w; cx.notify(); } })
+      .children(out);
+  }
+
+  // The "…" breadcrumb's list: the whole path, one folder per line (indented), then the file.
+  crumbMenuView(t, top) {
+    const parts = this.file.split("/"), name = parts.pop();
+    const rows = parts.map((part, k) => {
+      const path = parts.slice(0, k + 1).join("/");
+      return h_flex().id(`crumb-menu-${path}`).h(ROW).flex_none().pl(8 + k * 12).pr(10).gap(6).items_center().rounded(4).cursor_pointer()
+        .hover(s => s.bg(t.hover)).on_click((_e, cx) => { this.crumbMenu = false; this.revealFolder(path, cx); })
+        .child(image(folderIcon(part, false)).size(16).flex_none())
+        .child(div().flex_1().min_w(0).truncate().child(part));
+    });
+    rows.push(h_flex().h(ROW).flex_none().pl(8 + parts.length * 12).pr(10).gap(6).items_center().text_color(t.muted)
+      .child(image(fileIcon(name)).size(16).flex_none()).child(div().flex_1().min_w(0).truncate().child(name)));
+    return div().absolute().inset_0().id("crumb-menu-backdrop")
+      .on_mouse_down("left", (_e, cx) => { this.crumbMenu = false; cx.notify(); })
+      .child(v_flex().id("crumb-menu").absolute().top(top).left(12).min_w(220).max_w(420).max_h(400).overflow_y_scroll().p(5)
+        .rounded(8).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg().text_size(12.5)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .children(rows));
+  }
+
+  // A breadcrumb folder: back to the tree with that folder (and its parents) open and in view.
+  revealFolder(path, cx) {
+    if (this.file) this.go(null, cx);
+    if (this.query) this.clearSearch(cx);
+    const parts = path.split("/");
+    for (let k = 1; k <= parts.length; k++) {
+      const prefix = parts.slice(0, k).join("/");
+      if (!this.folders.has(prefix)) this.toggle(prefix, cx);
+    }
+    cx.spawn(async cx => {
+      for (let i = 0; i < 60 && this.pending.size; i++) await cx.sleep(50); // the folders load first
+      const row = this.rowOf(path);
+      if (row >= 0) { await cx.sleep(30); this.treeScroll.scroll_to_item(row); this.treeToRow(row); }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  // The tree row where `target` is drawn (same walk as rows()).
+  rowOf(target) {
+    let n = 0, found = -1;
+    const walk = prefix => {
+      for (const entry of this.entries.get(prefix) ?? []) {
+        if (found >= 0) return;
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (path === target) { found = n; return; }
+        n++;
+        if (entry.dir && this.folders.has(path)) walk(path);
+      }
+    };
+    walk("");
+    return found;
+  }
+
+  // Opens every folder that holds project files (git's list: ignored ones such as node_modules stay
+  // closed, as in VS Code), a few at a time.
+  expandAll(cx) {
+    const root = this.root, on = this.on, context = this.context;
+    if (!root || this.expanding) return;
+    this.expanding = true; cx.notify();
+    if (this.query) this.clearSearch(cx);
+    cx.spawn(async cx => {
+      try {
+        const files = await listFiles(root, on), dirs = new Set();
+        for (const f of files) { const parts = f.split("/"); for (let k = 1; k < parts.length; k++) dirs.add(parts.slice(0, k).join("/")); }
+        const todo = [...dirs].sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b)).slice(0, 2000);
+        for (const d of todo) this.folders.add(d);
+        for (let i = 0; i < todo.length; i += 8) {
+          if (!this.current(context)) return;
+          await Promise.all(todo.slice(i, i + 8).filter(d => !this.entries.has(d)).map(d => this.loadFolder(d, context).catch(() => null)));
+          cx.notify();
+        }
+      } finally { this.expanding = false; cx.notify(); }
+    });
+  }
+
+  // Closes every folder and goes back to the top of the project's tree.
+  collapseAll(cx) {
+    for (const folder of [...this.folders]) this.entries.delete(folder);
+    this.folders.clear();
+    this.goRoot(cx);
+  }
+
+  // Back to the project's tree, from the top (the open file stays in the history).
+  goRoot(cx) {
+    if (this.file) this.go(null, cx);
+    if (this.query) this.clearSearch(cx);
+    this.treeScroll.scroll_to_item(0);
+    cx.notify();
+  }
+  clearSearch(cx) { this.search.set_value(""); this.setQuery("", cx); }
+
+  // The files the filtered tree shows, in order.
+  items() { return this.filtered ?? []; }
+
+  openHit(i, cx) {
+    const item = this.items()[i];
+    if (!item) return;
+    this.hit = i; // the clicked result stays selected: going back shows it highlighted
+    this.search.blur(); // the search stays: going back shows the results again
+    this.focusOpened = item.path; // the keyboard goes to the opened file
+    this.go(item.path, cx); cx.notify();
+  }
+
+  moveHit(d, cx) {
+    const n = this.items().length;
+    if (!n) return;
+    this.hit = Math.max(0, Math.min(n - 1, this.hit + d));
+    this.hitScroll.scroll_to_item(this.items()[this.hit]?.row ?? this.hit); cx.notify();
+  }
+
+  searchBox(t) {
+    // Always in the header, between the title and the folder name (shown with the tree).
+    return h_flex().id("files-search").flex_1().min_w(60).h(24).px(7).gap(6).items_center().rounded(5)
+      .bg(t.background).border_1().border_color(this.searching ? t.accent : t.border).cursor_text()
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.search.focus(); })
+      .on_key_down((e, cx) => {
+        if (e.keystroke === "escape") { this.clearSearch(cx); this.search.blur(); cx.stop_propagation(); }
+        else if (e.keystroke === "down") { this.moveHit(1, cx); cx.stop_propagation(); }
+        else if (e.keystroke === "up") { this.moveHit(-1, cx); cx.stop_propagation(); }
+      })
+      .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(t.dim))
+      .child(div().flex_1().min_w(0).child(Input.new(this.search).text_size(12).text_color(t.foreground)))
+      .when(Boolean(this.query), el => el.child(iconButton("files-search-clear", "mods/workspace-chrome/x.svg", tr("clearSearch"), t,
+        cx => { this.clearSearch(cx); this.search.focus(); })));
+  }
+
+  // Search results as a flat list (default) or as a tree, like Changes' "View as tree/list".
+  // Kept in shared `files.searchView`.
+  searchAsList() { return shared("files.searchView") !== "tree"; }
+  toggleSearchView(cx) {
+    setShared("files.searchView", this.searchAsList() ? "tree" : "list");
+    this.hit = 0; this.hitScroll.scroll_to_item(0); cx.notify();
+  }
+
+  // The search results as a flat list, best match first: name + its folder in grey (like VS Code).
+  filteredList(t) {
+    const order = [], rows = [];
+    for (const path of this.hits) {
+      const k = order.length, cut = path.lastIndexOf("/"), name = path.slice(cut + 1), dir = cut > 0 ? path.slice(0, cut) : "";
+      order.push({ path, row: rows.length });
+      rows.push(h_flex().id(`fl-${path}`).h(ROW).flex_none().px(8).gap(6).items_center().rounded(4).cursor_pointer()
+        .when(k === this.hit, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => this.openHit(k, cx))
+        .tooltip(path)
+        .child(image(fileIcon(name)).size(16).flex_none())
+        .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+          .child(div().flex_none().max_w(260).truncate().child(name))
+          .when(Boolean(dir), el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dir)))));
+    }
+    return this.hitsView(order, rows, t);
+  }
+
+  hitsView(order, rows, t) {
+    this.filtered = order;
+    if (this.hit >= order.length) this.hit = Math.max(0, order.length - 1);
+    const note = this.allLoading && !this.all ? tr("searchingFiles") : !order.length ? tr("noMatches") : null;
+    return v_flex().id("files-hits").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.hitScroll).p(6)
+      .children(rows)
+      .when(Boolean(note), el => el.child(div().p(8).text_size(12).text_color(t.dim).child(note)));
+  }
+
+  // The Files tree, filtered as you type (like VS Code's explorer filter): only files whose name
+  // matches, inside their folders, all open.
+  filteredTree(t) {
+    if (this.searchAsList()) return this.filteredList(t);
+    const paths = this.hits;
+    const root = { dirs: new Map(), files: [] };
+    for (const path of paths) {
+      const parts = path.split("/"), name = parts.pop();
+      let node = root;
+      for (const p of parts) { if (!node.dirs.has(p)) node.dirs.set(p, { dirs: new Map(), files: [] }); node = node.dirs.get(p); }
+      node.files.push({ path, name });
+    }
+    const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+    const rows = [], order = [];
+    const walk = (node, prefix, depth) => {
+      for (const name of [...node.dirs.keys()].sort(byName)) {
+        const path = prefix ? `${prefix}/${name}` : name;
+        rows.push(h_flex().id(`ff-dir-${path}`).h(ROW).flex_none().pl(8 + depth * 16).pr(8).gap(6).items_center().rounded(4)
+          .child(svg("mods/my-files/chevron-down.svg").size(12).flex_none().text_color(t.dim))
+          .child(image(folderIcon(name, true)).size(16).flex_none())
+          .child(div().flex_1().min_w(0).truncate().child(name)));
+        walk(node.dirs.get(name), path, depth + 1);
+      }
+      for (const f of node.files.sort((a, b) => byName(a.name, b.name))) {
+        const k = order.length;
+        order.push({ path: f.path, row: rows.length });
+        rows.push(h_flex().id(`ff-${f.path}`).h(ROW).flex_none().pl(8 + depth * 16).pr(8).gap(6).items_center().rounded(4).cursor_pointer()
+          .when(k === this.hit, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.openHit(k, cx))
+          .child(div().w(12).flex_none())
+          .child(image(fileIcon(f.name)).size(16).flex_none())
+          .child(div().flex_1().min_w(0).truncate().child(f.name)));
+      }
+    };
+    walk(root, "", 0);
+    return this.hitsView(order, rows, t);
+  }
+
+
+
+
+  // Puts tree row `row` at the top ("smallest scroll" reveals: aim at the far edge when going down).
+  treeToRow(row) {
+    const h = this.treeScroll.viewport_size().height, visible = Math.max(1, Math.floor(h / ROW));
+    const top = Math.floor(this.treeScroll.offset().y / ROW), n = this.treeCount;
+    row = Math.max(0, Math.min(n - 1, row));
+    if (row > top) this.treeScroll.scroll_to_item(Math.min(n - 1, row + visible - 1));
+    else if (row < top) this.treeScroll.scroll_to_item(row);
+  }
+
+  tree(t) {
+    const rows = this.rows("", 0, [], t); this.treeCount = rows.length;
+    const vp = this.treeScroll.viewport_size(), cs = this.treeScroll.content_size(), off = this.treeScroll.offset().y;
+    const page = Math.max(1, Math.floor(vp.height / ROW) - 1);
+    return div().flex_1().min_h(0).relative()
+      .on_mouse_move((e, cx) => { if (this.treeBars.mouseMove(e)) cx.notify(); })
+      .on_mouse_up("left", (_e, cx) => { if (this.treeBars.mouseUp()) cx.notify(); })
+      .child(v_flex().id("files-tree").size_full().overflow_y_scroll().track_scroll(this.treeScroll).p(6).children(rows)
+        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? tr("loadingFiles") : this.root ? tr("noFiles") : tr("noFolder")))))
+        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child(tr("filesLimited")))))
+      .children([this.treeBars.bar("files-vbar", "y", t, {
+        length: vp.height, view: vp.height, content: cs.height, offset: off,
+        onTo: y => this.treeToRow(Math.round((y - 6) / ROW)),
+        onPage: dir => this.treeToRow(Math.floor(off / ROW) + dir * page),
+      })].filter(Boolean));
+  }
+
+  refreshIfDue(cx) {
+    const active = window()?.active !== false, context = this.context;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (!context) return;
+    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
+    if (!active || this.loading) return;
+    const now = Date.now();
+    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
+  }
+
+  watch(root, context, cx) {
+    if (context.on || context.watch?.root === root) return;
+    context.watch?.pending?.cancel();
+    const watch = { root };
+    context.watch = watch;
+    cx.spawn(async cx => {
+      try {
+        while (this.context === context && context.watch === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          if (paths.length && context.watch === watch && this.current(context)) {
+            context.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
+          }
+        }
+      } catch {
+        if (context.watch === watch) context.watch = null;
+      }
+    });
+  }
+
+  current(context) {
+    return this.context === context && key() === context.key;
+  }
+
+  async loadFolder(path, context) {
+    const { on, cwd: root } = context;
+    const entries = await directory(path ? under(root, path) : root, on);
+    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
+    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+  }
+
+  refresh(cx) {
+    const { cwd, on } = location(), next = key();
+    const visiting = next !== this.context?.key;
+    if (visiting) {
+      if (this.context) {
+        this.saved.set(this.context.key, { folders: this.folders, file: this.file });
+        this.context.watch?.pending?.cancel();
+      }
+      const saved = this.saved.get(next);
+      this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
+      this.pending = new Set(); this.marks = {}; this.show(null); this.back = []; this.fwd = []; this.error = null; this.limited = false;
+      this.loading = false;
+      if (saved?.file) this.show(saved.file, cx);
+    }
+    const context = this.context;
+    const now = Date.now();
+    if (!cwd) {
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.pollAt = now + 10000;
+      return;
+    }
+    if (this.loading) return;
+    if (context.catchUp && !context.dirtyAt) context.dirtyAt = now + 1;
+    const request = {
+      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting,
+      urgent: visiting || context.catchUp,
+      allowInactive: visiting,
+    };
+    context.catchUp = false;
+    context.pollAt = context.watchAt = now + 10000;
+    this.loading = true;
+    this.limited = false;
+    cx.spawn(async cx => {
+      try {
+        this.watch(cwd, context, cx);
+        const dirtyAtListing = context.dirtyAt;
+        for (const path of ["", ...this.folders]) {
+          if (!this.current(context)) return;
+          await this.loadFolder(path, context);
+        }
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+        if (!this.current(context)) return;
+        const marks = {};
+        let covered = dirtyAtListing;
+        if (top?.code === 0) {
+          const root = top.stdout.trim();
+          const scan = await repoStatus(root, on, request, cx, () => this.context === context);
+          if (!scan || !this.current(context)) return;
+          const { status, started, pollAt, watchAt } = scan;
+          context.lastStatus = started;
+          context.pollAt = pollAt;
+          context.watchAt = watchAt;
+          covered = Math.min(dirtyAtListing, started);
+          if (request.urgent && request.after > started) context.catchUp = true;
+          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
+            const xy = entry.slice(0, 2);
+            marks[under(root, entry.slice(3))] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+          }
+        } else {
+          context.watchAt = Date.now();
+        }
+        if (!this.current(context)) return;
+        if (context.dirtyAt <= covered) context.dirtyAt = 0;
+        this.marks = marks; this.error = null;
+      } catch (e) { if (this.current(context)) this.error = String(e); }
+      finally {
+        if (this.context === context) this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toggle(path, cx) {
+    if (this.folders.has(path)) {
+      for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
+        this.folders.delete(folder);
+        this.entries.delete(folder);
+      }
+    } else {
+      this.folders.add(path);
+      if (!this.entries.has(path) && !this.pending.has(path)) {
+        const context = this.context;
+        this.pending.add(path);
+        cx.spawn(async cx => {
+          try { await this.loadFolder(path, context); }
+          catch (e) { if (this.current(context)) this.error = String(e); }
+          finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
+        });
+      }
+    }
+    cx.notify();
+  }
+
+  async save(cx) {
+    if (!this.code || !this.file || this.on || this.truncated || this.saving) return;
+    const path = this.file, text = this.currentText();
+    if (text === this.original) return;
+    this.saving = true; cx.notify();
+    try {
+      await writeTextFile(under(this.root, path), text, this.original);
+      if (this.file === path) { this.original = text; this.dirty = false; }
+    } catch (e) {
+      notify({ title: tr("couldNotSave"), body: `${path}: ${String(e)}` });
+    } finally { this.saving = false; cx.notify(); }
+  }
+
+  currentText() { return this.mode === "view" && this.ed ? this.ed.value() : this.code.value(); }
+  updateDirty() { const d = Boolean(this.code) && this.currentText() !== this.original; if (d !== this.dirty) this.dirty = d; }
+
+  // Browser-like history between the file list (null) and opened files: the ← / → buttons and the
+  // mouse's back / forward buttons walk it.
+  go(path, cx) {
+    if (path === (this.file ?? null)) return;
+    (this.back ??= []).push(this.file ?? null); this.fwd = [];
+    this.show(path, cx);
+  }
+  goBack(cx) {
+    if (this.back?.length) { (this.fwd ??= []).push(this.file ?? null); this.show(this.back.pop(), cx); }
+    else if (this.file) { (this.fwd ??= []).push(this.file); this.show(null, cx); }
+    this.focusResults();
+    cx?.notify();
+  }
+  // Back on the file list with a search typed: the keyboard goes back to the search box.
+  focusResults() { if (!this.file && this.query.trim()) this.search.focus(); }
+  goForward(cx) {
+    if (!this.fwd?.length) return;
+    (this.back ??= []).push(this.file ?? null); this.show(this.fwd.pop(), cx);
+    this.focusResults();
+    cx?.notify();
+  }
+
+  show(path, cx) {
+    if (this.dirty && path !== this.file) {
+      notify({ title: tr("unsavedDiscarded"), body: this.file });
+    }
+    this.crumbMenu = false;
+    this.code?.release(); this.code = null; this.ed?.release(); this.ed = null; this.file = path; this.fileError = null;
+    this.original = null; this.dirty = false; this.truncated = false; this.mode = "edit"; this.lines = null;
+    if (!path || !cx) return;
+    const context = this.context, root = this.root, on = this.on;
+    cx.spawn(async cx => {
+      try {
+        const text = await readTextFile(under(root, path), { on });
+        if (this.file !== path || !this.current(context)) return;
+        if (text === null) { this.fileError = "This file is no longer available"; return; }
+        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        const t = theme(), ext = langOf(path, text), hext = path.includes(".") ? path.split(".").pop() : "txt";
+        this.truncated = text.length > 400000;
+        this.mode = supported(ext) && !this.truncated ? "view" : "edit";
+        this.lines = null; this.fns = new Set();
+        if (this.mode === "view") this.ed = new CodeEditor(text, { readonly: Boolean(on), onChange: () => this.updateDirty(), ext }, cx);
+        if (JS_EXTS.has(ext) && !on) this.resolveFunctions(path, text, root, context, cx);
+        this.original = text;
+        this.code = EditorState.new({ language: LANG[hext] ?? hext, readonly: this.truncated || Boolean(on),
+          value: this.truncated ? text.slice(0, 400000) + "\n… (file truncated)" : text,
+          font_family: settings().font_family, syntax: syntaxColors(t) });
+        this.codeTheme = themeKey();
+        this.code.on("change", (_e, cx) => { const d = this.code.value() !== this.original; if (d !== this.dirty) { this.dirty = d; cx.notify(); } });
+      } catch { if (this.file === path && this.current(context)) this.fileError = tr("cannotPreviewFile"); }
+      finally { cx.notify(); }
+      // Opened from the search: put the keyboard in the file once it is drawn.
+      if (this.focusOpened === path) {
+        this.focusOpened = null;
+        await cx.sleep(30);
+        if (this.file !== path) return;
+        if (this.ed && this.mode === "view") this.ed.focus.focus(); else this.code?.focus();
+        cx.notify();
+      }
+    });
+  }
+
+  rows(prefix, depth, out, t) {
+    if (out.length >= TOTAL || depth > 40) return out;
+    for (const entry of this.entries.get(prefix) ?? []) {
+      if (out.length >= TOTAL) break;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
+      out.push(h_flex().id(`file-${path}`).h(ROW).flex_none().pl(8 + depth * 16).pr(8).gap(6).items_center().rounded(4).cursor_pointer().hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.go(path, cx))
+        .child(entry.dir ? svg(`mods/my-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
+        .child(image(entry.dir ? folderIcon(entry.name, open) : fileIcon(entry.name)).size(16).flex_none())
+        .child(div().flex_1().min_w(0).truncate().child(entry.name))
+        .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
+      if (entry.dir && open) this.rows(path, depth + 1, out, t);
+    }
+    return out;
+  }
+
+  // Text the JS grammar leaves uncaptured (object keys, members, method calls, the decorator @).
+  baseColor() {
+    const ext = this.file?.includes(".") ? this.file.split(".").pop() : "";
+    return (LANG[ext] ?? ext) === "js" ? syntaxColors(theme()).member ?? null : null;
+  }
+
+  async openInVSCode(cx) {
+    if (!this.file || this.on) return;
+    try {
+      const r = await exec("open", ["-a", "Visual Studio Code", under(this.root, this.file)]);
+      if (r.code !== 0) throw new Error(r.stderr || "open failed");
+    } catch (e) { notify({ title: tr("couldNotOpenVSCode"), body: String(e) }); }
+  }
+
+  // Colors for the custom viewer: One Dark Pro exactly, else derived from the theme.
+  viewColors() {
+    const t = theme();
+    if (String(t.background).toLowerCase() === "#23272e") return { ...ONE_DARK, selection: "#3d4555", lineHighlight: "#2c313a", cursor: "#528bff" };
+    return { text: t.foreground, keyword: t.ansi5, string: t.ansi2, comment: t.dim, number: t.ansi3, literal: t.ansi3,
+      func: t.ansi4, type: t.ansi3, variable: t.ansi1, property: t.ansi1, punct: t.foreground, operator: t.ansi6, regex: t.ansi6, escape: t.ansi6 };
+  }
+
+  // Like VS Code's semantic colors: names that hold functions (declared here or exported as
+  // functions by the file or package they're imported from) are painted as functions.
+  resolveFunctions(path, text, root, context, cx) {
+    const norm = p => { const out = []; for (const x of p.split("/")) { if (x === "..") out.pop(); else if (x && x !== ".") out.push(x); } return out.join("/"); };
+    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    const bySpec = new Map();
+    for (const im of importedNames(text)) (bySpec.get(im.spec) ?? bySpec.set(im.spec, []).get(im.spec)).push(im);
+    cx.spawn(async cx => {
+      const fns = declaredFunctions(text);
+      for (const [spec, names] of bySpec) {
+        try {
+          if (spec.startsWith(".")) {
+            const base = norm(`${dir}/${spec}`);
+            for (const cand of [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}/index.ts`, `${base}/index.js`]) {
+              const src = await readTextFile(under(root, cand)).catch(() => null);
+              if (!src) continue;
+              const exported = declaredFunctions(src, true);
+              for (const n of names) if (exported.has(n.imported)) fns.add(n.local);
+              break;
+            }
+          } else {
+            const pkg = spec.split("/").slice(0, spec.startsWith("@") ? 2 : 1).join("/");
+            const alt = names.map(n => n.imported.replace(/\$/g, "\\$")).join("|");
+            const r = await exec("grep", ["-rhoE", `declare (function|const) (${alt})\\b( *: *(\\(|<|[A-Za-z_.]*(Fn|Function)\\b))?`, "--include=*.d.ts", under(root, `node_modules/${pkg}`)]);
+            const found = new Set();
+            for (const line of r.stdout.split("\n")) {
+              const m = /declare (function|const) ([\w$]+)\b( *: *(?:[(<]|[A-Za-z_.]*(?:Fn|Function)\b))?/.exec(line);
+              if (m && (m[1] === "function" || m[3])) found.add(m[2]);
+            }
+            for (const n of names) if (found.has(n.imported)) fns.add(n.local);
+          }
+        } catch {}
+      }
+      if (this.file !== path || this.context !== context) return;
+      this.fns = fns; this.lines = null; cx.notify();
+    });
+  }
+
+  setMode(mode, cx) {
+    if (!this.code || !this.ed || mode === this.mode) return;
+    if (mode === "edit") { this.code.set_value(this.ed.value()); this.mode = mode; this.code.focus(); }
+    else { this.ed.setValue(this.code.value()); this.mode = mode; this.ed.focus.focus(); }
+    this.updateDirty(); cx.notify();
+  }
+
+  viewer(t, font) {
+    return this.ed.render(t, font, this.viewColors(), this.fns ?? new Set(), { onSave: cx => this.save(cx) });
+  }
+
+  retheme() {
+    if (!this.code || this.codeTheme === themeKey()) return;
+    const value = this.code.value(), range = this.code.selected_range(), ext = this.file.includes(".") ? this.file.split(".").pop() : "txt";
+    const old = this.code;
+    this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: this.truncated || Boolean(this.on), value,
+      font_family: settings().font_family, syntax: syntaxColors(theme()) });
+    this.code.set_selected_range(range);
+    this.code.on("change", (_e, cx) => { const d = this.code.value() !== this.original; if (d !== this.dirty) { this.dirty = d; cx.notify(); } });
+    old.release();
+    this.codeTheme = themeKey();
+  }
+
+  render(cx) {
+    this.retheme();
+    if (key() !== this.context?.key) this.refresh(cx);
+    else this.refreshIfDue(cx);
+    const t = theme();
+    const font = this.code ? settings() : null;
+    const bare = props()?.bare === true;
+    return v_flex().id("files").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.goBack(cx); })
+      .on_mouse_down("forward", (_e, cx) => { cx.stop_propagation(); this.goForward(cx); })
+      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
+        .when(bare, el => el.text_size(12.5))
+        .when(!bare, el => el.border_b(1).border_color(t.border))
+        .when(Boolean(this.file) || this.back?.length > 0 || this.fwd?.length > 0, el => el.child(h_flex().gap(2)
+          .child(iconButton("files-back", "arrow-left", tr("back"), t, cx => this.goBack(cx), Boolean(this.file) || this.back?.length > 0))
+          .child(iconButton("files-forward", "arrow-right", tr("forward"), t, cx => this.goForward(cx), this.fwd?.length > 0))))
+        .child(iconButton("files-home", "home", tr("projectRoot"), t, cx => this.goRoot(cx)))
+        .when(!this.file, el => el.child(this.searchBox(t)))
+        // With a search, its results as a tree or a list (like Changes' "View as tree/list").
+        .when(!this.file && Boolean(this.query.trim()), el => el.child(iconButton("files-search-view",
+          this.searchAsList() ? "list-tree" : "list", this.searchAsList() ? tr("viewAsTree") : tr("viewAsList"), t,
+          cx => this.toggleSearchView(cx))))
+        // VS Code's "Collapse Folders in View" (in place of the project's name, at the user's request).
+        .when(!this.file, el => el.child(h_flex().gap(2)
+          .child(iconButton("files-expand", "expand-all", tr("expandFolders"), t, cx => this.expandAll(cx), !this.expanding))
+          .child(iconButton("files-collapse", "collapse-all", tr("collapseFolders"), t, cx => this.collapseAll(cx)))))
+        .when(Boolean(this.file), el => el.child(this.breadcrumb(t)))
+        .when(Boolean(this.code) && this.dirty, el => el.child(div().id("files-save").flex_none().px(8).py(2).rounded(6).cursor_pointer().bg(t.hover).text_size(12)
+          .on_click((_e, cx) => { this.save(cx); }).child(this.saving ? tr("saving") : tr("save"))))
+        .when(Boolean(this.file) && !this.on, el => el.child(div().id("files-vscode").flex_none().px(8).py(2).rounded(6).cursor_pointer().hover(s => s.bg(t.hover)).text_size(12).text_color(t.muted)
+          .on_click((_e, cx) => { this.openInVSCode(cx); }).child(tr("vscode")))))
+      // With text in the header's search, the tree shows only the matching files.
+      .when(!this.file, el => el.child(this.query.trim() ? this.filteredTree(t) : this.tree(t)))
+      .when(Boolean(this.file), el => el.child(this.code && this.ed && this.mode === "view"
+        ? this.viewer(t, font)
+        : this.code
+        ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0).when(Boolean(this.baseColor()), el => el.text_color(this.baseColor()))
+        : div().p(12).text_color(t.dim).child(this.fileError || tr("loadingFile"))))
+      .when(Boolean(this.file && this.crumbMenu), el => el.child(this.crumbMenuView(t, bare ? 32 : 40)));
+  }
+}

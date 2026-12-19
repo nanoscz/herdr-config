@@ -1,0 +1,33 @@
+{
+  "zoom": 1,
+  "sounds": {
+    "enabled": true
+  },
+  "font_ligatures": false,
+  "terminal_rtl": false,
+  "terminal_line_height": 1,
+  "terminal_cell_width": 1,
+  "terminal_scroll_speed": 1,
+  "minimum_contrast": 1,
+  "appearance": "dark",
+  "telemetry": false,
+  "layouts": {
+    "main": {
+      "pane_gaps": "off",
+      "sidebar_button": "hide",
+      "space_marks": "color",
+      "helpers": "show"
+    },
+    "my-layout": {
+      "pane_gaps": "off",
+      "sidebar_button": "hide",
+      "space_marks": "color",
+      "helpers": "show",
+      "language": "en"
+    }
+  },
+  "font_size": 13,
+  "font": "JetBrains Mono",
+  "font_weight": 500,
+  "font_weight_bold": 700
+}
