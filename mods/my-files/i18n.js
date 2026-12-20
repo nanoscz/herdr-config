@@ -146,6 +146,8 @@ const TEXTS = {
     // Changes: discard all
     discardAll: "Discard All Changes",
     discardAllConfirm: "Discard all changes?",
+    discardFile: "Discard Changes",
+    discardFileConfirm: "Discard the changes in \u201c{name}\u201d?",
     discardTracked: "{n} file(s) go back to their staged or committed version.",
     discardUntrackedTrash: "{n} untracked file(s) are moved to the Trash.",
     discardUntrackedForever: "{n} untracked file(s) are deleted for good.",
@@ -156,6 +158,8 @@ const TEXTS = {
     // Changes: descartar todo
     discardAll: "Descartar todos los cambios",
     discardAllConfirm: "¿Descartar todos los cambios?",
+    discardFile: "Descartar cambios",
+    discardFileConfirm: "¿Descartar los cambios de \u201c{name}\u201d?",
     discardTracked: "{n} archivo(s) vuelven a su versión staged o del último commit.",
     discardUntrackedTrash: "{n} archivo(s) sin seguimiento se mueven a la Papelera.",
     discardUntrackedForever: "{n} archivo(s) sin seguimiento se eliminan para siempre.",

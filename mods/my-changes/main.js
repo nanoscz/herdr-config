@@ -679,7 +679,8 @@ export default class Changes extends View {
   // committed) version, untracked ones are deleted (to the Trash on this Mac). Staged changes stay.
   // Conflicted files are left alone. Asks first (discarding).
   discardPlan() {
-    const files = this.files.filter(f => f.unstaged && f.unstaged.status !== "!");
+    const one = this.discarding?.path;
+    const files = this.files.filter(f => f.unstaged && f.unstaged.status !== "!" && (!one || f.path === one));
     return { tracked: files.filter(f => !f.fresh).map(f => f.path), untracked: files.filter(f => f.fresh).map(f => f.path) };
   }
 
@@ -687,7 +688,8 @@ export default class Changes extends View {
     const root = this.root, on = this.on, { tracked, untracked } = this.discardPlan();
     this.discarding = null;
     if (!root || (!tracked.length && !untracked.length)) return;
-    if (this.edit) { this.edit.ed.release(); this.edit = null; } // its text is being thrown away
+    // The open file's edits are being thrown away too.
+    if (this.edit && (tracked.includes(this.edit.path) || untracked.includes(this.edit.path))) { this.edit.ed.release(); this.edit = null; }
     this.discardBusy = true; cx.notify();
     cx.spawn(async cx => {
       const chunks = list => { const out = []; for (let i = 0; i < list.length; i += 200) out.push(list.slice(i, i + 200)); return out; };
@@ -724,11 +726,11 @@ export default class Changes extends View {
       .on_mouse_down("left", (_e, cx) => { this.discarding = null; cx.notify(); })
       .child(v_flex().id("changes-discard").w(340).p(16).gap(8).rounded(10).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(div().font_semibold().child(tr("discardAllConfirm")))
+        .child(div().font_semibold().child(this.discarding?.path ? tr("discardFileConfirm", { name: this.discarding.path.split("/").pop() }) : tr("discardAllConfirm")))
         .children(lines.map(line => div().text_size(12).text_color(t.muted).child(line)))
         .child(h_flex().gap(8).justify_end().pt(6)
           .child(button("changes-discard-cancel", tr("cancel"), false, cx => { this.discarding = null; cx.notify(); }))
-          .child(button("changes-discard-ok", tr("discardAll"), true, cx => this.discardAll(cx)))));
+          .child(button("changes-discard-ok", tr(this.discarding?.path ? "discardFile" : "discardAll"), true, cx => this.discardAll(cx)))));
   }
 
   // A small square button inside a row; it does not open or fold the row.
@@ -744,7 +746,7 @@ export default class Changes extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(g.label))
         .child(staged ? this.rowAction(`unstage-all`, "−", tr("unstageAll"), t, cx => this.unstageAll(cx))
           : h_flex().gap(2)
-            .child(iconButton("discard-all", "undo", tr("discardAll"), t, cx => { this.discarding = true; this.handle.focus(); cx.notify(); }, !this.discardBusy))
+            .child(iconButton("discard-all", "undo", tr("discardAll"), t, cx => { this.discarding = { all: true }; this.handle.focus(); cx.notify(); }, !this.discardBusy))
             .child(this.rowAction(`stage-all`, "+", tr("stageAll"), t, cx => this.stageAll(cx))))
         .child(div().px(6).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(g.files.length)));
     }
@@ -765,7 +767,10 @@ export default class Changes extends View {
       .when(st.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${st.add}`)))
       .when(st.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${st.del}`)))
       .child(staged ? this.rowAction(`unstage-${f.path}`, "−", tr("unstageFile"), t, cx => this.unstageFile(f.path, cx))
-        : this.rowAction(`stage-${f.path}`, "+", tr("stageFile"), t, cx => this.stageFile(f.path, cx)))
+        : h_flex().gap(2)
+          .when(st.status !== "!", el => el.child(iconButton(`discard-${f.path}`, "undo", tr("discardFile"), t,
+            cx => { this.discarding = { path: f.path }; this.handle.focus(); cx.notify(); }, !this.discardBusy)))
+          .child(this.rowAction(`stage-${f.path}`, "+", tr("stageFile"), t, cx => this.stageFile(f.path, cx))))
       .child(div().w(12).flex_none().text_right().text_size(11).text_color(st.status === "A" || st.status === "U" ? t.ansi2 : st.status === "D" || st.status === "!" ? t.ansi1 : t.blocked).child(st.status));
   }
 

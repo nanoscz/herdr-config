@@ -34,7 +34,7 @@ staging, all available in English or Spanish.
   the git index like VS Code; **⌘S** saves.
 - *Staged Changes* and *Changes* groups, with **+ / −** buttons per file and per group.
 - Per hunk: **↺ Revert** and **+ Stage** (stages only that hunk).
-- **↺ Discard All Changes** on the *Changes* group (asks first): tracked files go back to their staged or
+- **↺ Discard All Changes** on the *Changes* group, and **↺** per file (both ask first): tracked files go back to their staged or
   committed version, untracked files go to the Trash. Staged changes and conflicted files are left alone.
 - List or tree view (with compacted folders); ← / → move between files.
 
