@@ -1,11 +1,13 @@
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, ScrollHandle, v_resizable, resizable_panel } from "gpui-base";
 import { AutoBars } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import { iconButton } from "./ui.js";
 
 // List row height, the same as the Files tree: VS Code's 22px + 20%.
 const ROW = 26;
+// Default height of the file list above the diff; the user drags the divider to change it.
+const LIST_HEIGHT = 240;
 import { tr, lang } from "./i18n.js";
 import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, nextCommand, notify, shared, setShared } from "herdr";
 import { CodeEditor } from "./editor.js";
@@ -712,11 +714,16 @@ export default class Changes extends View {
           cx => { setShared("changes.view", this.asTree() ? "list" : "tree"); cx.notify(); }))
         .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
       // overflow_y_scrollbar() wraps the list, so its flex sizing never reached the panel's layout.
-      .child(div().flex_1().min_h(44).max_h(listRows.length * ROW + 12).relative().border_b(1).border_color(t.border)
+      // List and diff are split by a draggable divider, like Spaces / Agents in the sidebar.
+      .child(div().flex_1().min_h(0).child(v_resizable("changes-split").size_full()
+        .on_resize((sizes) => setShared("changes.listHeight", Math.round(sizes[0])))
+        .child(resizable_panel().size(shared("changes.listHeight") ?? LIST_HEIGHT).size_range(ROW + 18)
+        .child(div().size_full().relative()
         .on_mouse_move((e, cx) => { if (this.listBars.mouseMove(e)) cx.notify(); })
         .on_mouse_up("left", (_e, cx) => { if (this.listBars.mouseUp()) cx.notify(); })
         .child(v_flex().id("changes-list").absolute().inset_0().overflow_y_scroll().track_scroll(this.listScroll).p(6).children(listRows.map(r => this.listRow(r, t))).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? tr("loadingChanges") : this.root ? tr("noChanges") : tr("noFolder"))))))
-        .children(this.listBar(t)))
+        .children(this.listBar(t))))
+        .child(resizable_panel().size_range(80).child(v_flex().size_full().min_h(0).overflow_hidden()
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(tr("changesLimited"))))
       .when(Boolean(this.open) && !this.on, el => el.child(h_flex().flex_none().h(30).px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(12)
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child((this.edit?.dirty ? "● " : "") + (this.open ?? "")))
@@ -733,7 +740,7 @@ export default class Changes extends View {
           .child(div().w_full().min_w(Math.max(300, this.longest * charWidth(size) + this.gutter(size) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
             (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
         .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
-        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))))
+        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))))))))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
