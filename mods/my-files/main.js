@@ -129,6 +129,8 @@ export default class Files extends View {
     this.refresh(cx);
     cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c === "save") await this.save(cx); if (c === "search") this.focusSearch(cx); cx.notify(); } });
     cx.timer.every(500, cx => this.refreshIfDue(cx));
+    // The open file follows the disk while it has no unsaved edits (e.g. Changes discarded it).
+    cx.timer.every(1500, cx => this.syncOpenFile(cx));
     // Unsaved edits, for the dot on the tab bar's Files button (my-sheet-tabs). Written only when it changes.
     cx.timer.every(250, () => { const d = Boolean(this.dirty); if (Boolean(shared("files.dirty")) !== d) setShared("files.dirty", d); });
     // The file list's own rounded scrollbar: show it while it scrolls, then fade it.
@@ -484,6 +486,7 @@ export default class Files extends View {
         while (this.context === context && context.watch === watch) {
           watch.pending = watchFolder(root);
           const paths = await watch.pending;
+          if (paths.length && context.watch === watch && this.current(context) && this.file && paths.some(p => p === under(root, this.file))) this.syncOpenFile(cx);
           if (paths.length && context.watch === watch && this.current(context)) {
             context.dirtyAt = Date.now() + 1;
             this.refreshIfDue(cx);
@@ -631,6 +634,24 @@ export default class Files extends View {
         cx.notify();
       }
     });
+  }
+
+  // Like VS Code: an open file with no unsaved edits shows what is on disk now, keeping its place.
+  // One with unsaved edits is left alone (saving it then offers to overwrite or discard).
+  async syncOpenFile(cx) {
+    if (!this.file || !this.code || this.dirty || this.saving || this.truncated || this.syncing || window()?.active === false) return;
+    const path = this.file, root = this.root, on = this.on, context = this.context;
+    this.syncing = true;
+    try {
+      const text = await readTextFile(under(root, path), { on }).catch(() => undefined);
+      if (this.file !== path || !this.current(context) || this.dirty || text === undefined || text === this.original) return;
+      if (text === null || text.includes("\0") || text.length > 400000) { this.show(path, cx); cx.notify(); return; } // gone, binary or too big now
+      this.original = text;
+      this.ed?.setValue(text);
+      this.code.set_value(text);
+      this.dirty = false; this.lines = null; this.conflict = false;
+      cx.notify();
+    } finally { this.syncing = false; }
   }
 
   // The disk's version wins: drop the edits and load the file again.
