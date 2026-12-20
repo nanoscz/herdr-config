@@ -7,6 +7,7 @@ import { AutoBars } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import { iconButton, conflictBanner, isSaveConflict, confirmDialog } from "./ui.js";
 import * as ops from "./fileops.js";
+import { MergeEditor, inlineConflicts, hasConflictMarkers, resolveButton } from "./merge.js";
 
 // Tree row height: VS Code's explorer (22px) + 20%.
 const ROW = 26;
@@ -640,7 +641,7 @@ export default class Files extends View {
 
   // `force`: the file changed on disk since it was opened, and the person chose to keep their version.
   async save(cx, force = false) {
-    if (!this.code || !this.file || this.on || this.truncated || this.saving) return;
+    if (!this.code || !this.file || this.on || this.truncated || this.saving || this.merge) return;
     const path = this.file, text = this.currentText(), abs = under(this.root, path);
     if (text === this.original && !force) return;
     this.saving = true; cx.notify();
@@ -724,6 +725,7 @@ export default class Files extends View {
       notify({ title: tr("unsavedDiscarded"), body: this.file });
     }
     this.crumbMenu = false; this.conflict = false;
+    this.merge?.release(); this.merge = null;
     this.code?.release(); this.code = null; this.ed?.release(); this.ed = null; this.file = path; this.fileError = null;
     this.original = null; this.dirty = false; this.truncated = false; this.mode = "edit"; this.lines = null;
     if (!path || !cx) return;
@@ -736,9 +738,13 @@ export default class Files extends View {
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
         const t = theme(), ext = langOf(path, text), hext = path.includes(".") ? path.split(".").pop() : "txt";
         this.truncated = text.length > 400000;
-        this.mode = supported(ext) && !this.truncated ? "view" : "edit";
+        // A file with conflict markers opens in our editor whatever its language, for the Accept links.
+        this.mode = (supported(ext) || hasConflictMarkers(text)) && !this.truncated ? "view" : "edit";
         this.lines = null; this.fns = new Set();
-        if (this.mode === "view") this.ed = new CodeEditor(text, { readonly: Boolean(on), onChange: () => this.updateDirty(), ext }, cx);
+        if (this.mode === "view") {
+          this.ed = new CodeEditor(text, { readonly: Boolean(on), onChange: () => this.updateDirty(), ext }, cx);
+          this.ed.blocks = inlineConflicts(this.ed);
+        }
         if (JS_EXTS.has(ext) && !on) this.resolveFunctions(path, text, root, context, cx);
         this.original = text;
         this.code = EditorState.new({ language: LANG[hext] ?? hext, readonly: this.truncated || Boolean(on),
@@ -1001,6 +1007,29 @@ export default class Files extends View {
     return out;
   }
 
+  // VS Code's merge editor for the open file's conflicts, at conflict `k`.
+  openMerge(cx, k = 0) {
+    if (!this.ed || this.on || !this.ed.conflicts?.length) return;
+    const path = this.file, ed = this.ed, ext = langOf(path, this.original ?? "");
+    this.merge?.release();
+    const merge = this.merge = new MergeEditor({
+      path, root: this.root, on: this.on, text: ed.value(), ext, expected: this.original,
+      onDone: (text, cx) => {
+        if (this.merge !== merge) return;
+        merge.release(); this.merge = null;
+        if (this.file === path && this.ed === ed) {
+          this.original = text; ed.setValue(text); this.code?.set_value(text); this.dirty = false;
+          this.focusEditor(path, cx);
+        }
+        if (this.context) this.context.dirtyAt = Date.now() + 1; // the tree's git marks
+        cx.notify();
+      },
+      onClose: cx => { if (this.merge === merge) { merge.release(); this.merge = null; this.focusEditor(path, cx); } cx.notify(); },
+    }, cx);
+    merge.revealSoon(k, cx);
+    cx.notify();
+  }
+
   // Text the JS grammar leaves uncaptured (object keys, members, method calls, the decorator @).
   baseColor() {
     const ext = this.file?.includes(".") ? this.file.split(".").pop() : "";
@@ -1128,11 +1157,16 @@ export default class Files extends View {
           .on_click((_e, cx) => { this.openInVSCode(cx); }).child(tr("vscode")))))
       // With text in the header's search, the tree shows only the matching files.
       .when(!this.file, el => el.child(this.query.trim() ? this.filteredTree(t) : this.tree(t)))
-      .when(Boolean(this.file), el => el.child(this.code && this.ed && this.mode === "view"
+      .when(Boolean(this.file), el => el.child(this.merge
+        ? this.merge.render(t, settings(), this.viewColors())
+        : this.code && this.ed && this.mode === "view"
         ? this.viewer(t, font)
         : this.code
         ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0).when(Boolean(this.baseColor()), el => el.text_color(this.baseColor()))
         : div().p(12).text_color(t.dim).child(this.fileError || tr("loadingFile"))))
+      // A file with conflict markers: VS Code's "Resolve in Merge Editor".
+      .when(Boolean(this.file && !this.merge && !this.on && this.ed && this.mode === "view" && this.ed.conflicts?.length), el =>
+        el.child(resolveButton("files-merge", t, cx => this.openMerge(cx))))
       .when(Boolean(this.file && this.conflict), el => el.child(conflictBanner("files-conflict", t, this.file.split("/").pop(), {
         busy: this.saving, overwrite: cx => this.save(cx, true), discard: cx => this.reloadFromDisk(cx),
         dismiss: cx => { this.conflict = false; cx.notify(); } })))

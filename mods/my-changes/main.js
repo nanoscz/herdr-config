@@ -13,6 +13,7 @@ const SPLIT = 5, LIST_MIN = ROW + 18, DIFF_MIN = 80;
 import { tr, lang } from "./i18n.js";
 import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, nextCommand, notify, shared, setShared } from "herdr";
 import { CodeEditor } from "./editor.js";
+import { MergeEditor, inlineConflicts, resolveButton, hasConflictMarkers } from "./merge.js";
 import { diffLines } from "./diff.js";
 import { highlightFile, supported, ONE_DARK, langOf } from "./highlight.js";
 
@@ -191,7 +192,7 @@ export default class Changes extends View {
     if (visiting) {
       this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0 }; this.root = null; this.files = []; this.open = null;
-      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.closed = false; this.limited = false;
+      this.setLines([]); this.message = ""; this.input.set_value(""); this.mergeMsg = null; this.sync = null; this.error = null; this.note = null; this.closed = false; this.limited = false;
       this.loading = false;
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
@@ -262,7 +263,33 @@ export default class Changes extends View {
             : Y === " " ? null : { status: Y === "D" ? "D" : "M", ...(side.changes[path] ?? { add: 0, del: 0 }) };
           files.push({ path, status: s, fresh, ...stat, staged, unstaged });
         }
+        // A cherry-pick, merge or revert waiting for its commit leaves its message in MERGE_MSG (VS Code
+        // pre-fills the commit box with it). Comment lines (# Conflicts: …) are dropped, as git commit does.
+        let mergeMsg = null;
+        const msgPath = await git(["rev-parse", "--git-path", "MERGE_MSG"]).catch(() => null);
+        if (msgPath?.code === 0) {
+          const p = msgPath.stdout.trim();
+          const text = await readTextFile(p.startsWith("/") ? p : `${root}/${p}`, { on }).catch(() => null);
+          const full = (text ?? "").split(/\r?\n/).filter(l => !l.startsWith("#")).join("\n").trim();
+          if (full) mergeMsg = { full, subject: full.split("\n")[0].trim() };
+        }
+        // VS Code's Sync Changes / Publish Branch: commits ahead of / behind the branch's upstream (as
+        // of the last fetch), or a branch with no upstream yet and a remote to publish it to.
+        let sync = null;
+        const branch = (await git(["branch", "--show-current"])).stdout?.trim();
+        if (branch && (await git(["rev-parse", "--verify", "--quiet", "HEAD"])).code === 0) {
+          const up = await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+          if (up.code === 0) {
+            const [ahead, behind] = (await git(["rev-list", "--left-right", "--count", "HEAD...@{u}"])).stdout.trim().split(/\s+/).map(Number);
+            sync = { branch, upstream: up.stdout.trim(), ahead: ahead || 0, behind: behind || 0 };
+          } else {
+            const remotes = (await git(["remote"])).stdout.split("\n").filter(Boolean);
+            if (remotes.length) sync = { branch, publish: remotes.includes("origin") ? "origin" : remotes[0] };
+          }
+        }
         if (!this.current(context)) return;
+        this.sync = sync;
+        this.applyMergeMessage(mergeMsg);
         this.root = root; this.on = on; this.hasHead = hasHead; this.files = files; this.limited = entries.length > 1000; this.error = null;
         this.publishCount(entries.length);
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
@@ -304,6 +331,11 @@ export default class Changes extends View {
       lines = first < 0 ? [file.binary ? tr("binaryChanged") : tr("noTextDiff")] : all.slice(first);
     }
     if (this.current(context) && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+    // Conflict markers on disk: "Resolve in Merge Editor" shows in "Changes only" too (no editor there).
+    if (this.openSec !== "staged" && !on) {
+      const disk = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+      if (this.current(context) && this.open === path) this.conflictDisk = disk && !disk.includes("\0") && hasConflictMarkers(disk) ? { path, disk } : null;
+    } else if (this.open === path) this.conflictDisk = null;
     // Highlight both whole files, so a hunk that starts inside a tag, string or comment keeps its colors.
     const ext = langOf(path);
     if (this.colors && supported(ext) && this.open === path && (file.add + file.del) < 2000) {
@@ -342,6 +374,7 @@ export default class Changes extends View {
   }
 
   closeEdit() {
+    this.merge?.release(); this.merge = null;
     if (!this.edit) return;
     if (this.edit.dirty) notify({ title: tr("unsavedDiscarded"), body: this.edit.path });
     this.edit.ed.release(); this.edit = null;
@@ -350,23 +383,26 @@ export default class Changes extends View {
   startEdit(cx) {
     const path = this.open, file = this.files.find(f => f.path === path), root = this.root, on = this.on, context = this.context;
     if (!path || !file || on) return;
-    if (file.status === "D" || file.status === "U") return;
+    if (file.status === "D") return;
     if (this.openSec === "staged") return; // the staged view is a read-only diff, as in VS Code
     this.editTried = path;
     cx.spawn(async cx => {
       const disk = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
       if (disk === null || disk.includes("\0") || disk.length > 2000000) return;
+      // A conflicted file opens without the diff, with VS Code's Accept links on each conflict and the
+      // merge editor: git's unmerged files, and files still holding conflict markers after git add.
+      const conflicted = file.status === "U" || hasConflictMarkers(disk);
       // The diff is drawn against the index (what is staged), as VS Code does: staging a block
       // makes it leave the diff. A file that isn't in the index compares with nothing.
       const r = await exec("git", [...READ, "show", `:./${path}`], { cwd: root, on }).catch(() => null);
       const old = r?.code === 0 ? r.stdout : "";
       if (!this.current(context) || this.open !== path) return;
-      const same = this.edit && this.edit.path === path;
+      const same = this.edit && this.edit.path === path && this.edit.conflicted === conflicted;
       if (same && this.edit.base !== old) this.edit.setBase(old); // staged elsewhere: redraw the diff
       if (same && (this.edit.disk === disk || this.edit.dirty)) { cx.notify(); return; } // nothing new on disk
       const keep = same ? { cursor: this.edit.ed.cursor } : null;
       const lang = langOf(path, disk);
-      const edit = { path, disk, dirty: false };
+      const edit = { path, disk, dirty: false, conflicted };
       edit.setBase = text => {
         const C = this.editColors();
         edit.base = text;
@@ -380,6 +416,7 @@ export default class Changes extends View {
       edit.ed = new CodeEditor(disk, {
         ext: lang,
         onChange: () => { edit.dirty = edit.ed.value() !== edit.disk; },
+      ...(conflicted ? {} : {
         decorate: lines => {
           const d = diffLines(edit.oldLines, lines);
           if (!d) return { added: new Set(), removed: new Map() };
@@ -391,7 +428,9 @@ export default class Changes extends View {
           { icon: "mods/my-files/undo.svg", tip: tr("revertBlock"), run: h => edit.ed.replaceLines(h.newStart, h.newEnd, edit.oldLines.slice(h.oldStart, h.oldEnd)) },
           { icon: "mods/workspace-chrome/plus.svg", tip: tr("stageBlock"), run: (h, cx) => this.stageBlock(edit, h, cx) },
         ],
+      }),
       }, cx);
+      if (conflicted) edit.ed.blocks = inlineConflicts(edit.ed);
       if (keep) { this.edit.ed.release(); this.edit = null; }
       this.closeEdit();
       this.edit = edit;
@@ -399,7 +438,7 @@ export default class Changes extends View {
       // Start at the first change.
       const view = edit.ed.layout();
       if (view) {
-        const first = view.rows.findIndex(r => r.line === undefined || edit.ed.deco.added.has(r.line));
+        const first = view.rows.findIndex(r => r.line === undefined || edit.ed.deco?.added.has(r.line));
         if (first > 0) {
           const row = view.rows[first];
           if (row.line !== undefined) edit.ed.cursor = { line: row.line, col: 0 };
@@ -412,6 +451,40 @@ export default class Changes extends View {
       // The list must be drawn once before it can scroll.
       if (edit.firstChange !== undefined) { await cx.sleep(60); if (this.edit === edit) { edit.ed.scroll.scroll_to_item(edit.firstChange, "center"); cx.notify(); } }
     });
+  }
+
+  // VS Code's merge editor for the open file's conflicts, at conflict `k`. Complete Merge saves and
+  // stages the file, which then leaves the conflicts.
+  // From the full-file editor (its buffer), or from "Changes only" (the file on disk).
+  openMerge(cx, k = 0) {
+    const edit = this.edit?.path === this.open && this.edit.conflicted && this.edit.ed.conflicts?.length ? this.edit : null;
+    const src = edit ? { path: edit.path, text: edit.ed.value(), disk: edit.disk }
+      : this.conflictDisk?.path === this.open ? { path: this.open, text: this.conflictDisk.disk, disk: this.conflictDisk.disk } : null;
+    if (!src || this.on) return;
+    this.merge?.release();
+    const merge = this.merge = new MergeEditor({
+      path: src.path, root: this.root, on: this.on, text: src.text, ext: langOf(src.path, src.disk), expected: src.disk,
+      onDone: (_text, cx) => {
+        if (this.merge !== merge) return;
+        // The file moves to Staged Changes: carry on with the next file of its group (or the one before
+        // it, for the last), as listed, rather than losing the selection.
+        const sec = this.openSec ?? "changes", list = this.secOrder(sec), at = list.findIndex(f => f.path === src.path);
+        const next = at < 0 ? null : (list[at + 1] ?? list[at - 1])?.path ?? null;
+        if (edit && this.edit === edit) { edit.dirty = false; this.closeEdit(); } else { merge.release(); this.merge = null; }
+        if (next) {
+          this.open = null; this.goSec(next, sec, cx);
+          const row = this.tree().rows.findIndex(r => !r.head && !r.dir && r.sec === sec && r.f.path === next);
+          if (row >= 0) this.listScroll?.scroll_to_item(row); // keep it in view
+        } else {
+          // It was the group's last file: nothing selected ("Select a file…"), not its staged diff.
+          this.open = null; this.openSec = null; this.closed = true; this.conflictDisk = null; this.setLines([]);
+        }
+        this.refresh(cx, true); cx.notify();
+      },
+      onClose: cx => { if (this.merge === merge) { merge.release(); this.merge = null; if (edit && this.edit === edit) edit.ed.focus.focus(); } cx.notify(); },
+    }, cx);
+    merge.revealSoon(k, cx);
+    cx.notify();
   }
 
   // Stages one block: the index gets its text with only this block of the buffer applied.
@@ -447,7 +520,7 @@ export default class Changes extends View {
   // `force`: the file changed on disk since it was opened, and the person chose to keep their version.
   async saveEdit(cx, force = false) {
     const edit = this.edit;
-    if (!edit || (!edit.dirty && !force) || edit.saving) return;
+    if (!edit || (!edit.dirty && !force) || edit.saving || this.merge) return;
     const text = edit.ed.value(), abs = `${this.root}/${edit.path}`;
     edit.saving = true; cx.notify();
     try {
@@ -494,7 +567,7 @@ export default class Changes extends View {
 
   pick(path, cx) {
     this.closeEdit();
-    this.open = this.open === path ? null : path; this.setLines([]); this.note = null;
+    this.open = this.open === path ? null : path; this.setLines([]); this.note = null; this.conflictDisk = null;
     this.closed = !this.open;
     const context = this.context;
     if (this.open) cx.spawn(async (cx) => {
@@ -506,9 +579,57 @@ export default class Changes extends View {
     cx.notify();
   }
 
+  // Puts MERGE_MSG's first line in an empty commit box (the box is one line; committing that line
+  // commits the whole message). Takes it away again once the operation ends, if left untouched.
+  applyMergeMessage(m) {
+    const prev = this.mergeMsg;
+    this.mergeMsg = m;
+    if (this.typing || m?.full === prev?.full) return;
+    const untouched = !this.message.trim() || (prev && this.message.trim() === prev.subject);
+    if (!untouched) return;
+    const value = m ? m.subject : "";
+    if (this.message !== value) { this.message = value; this.input.set_value(value); }
+  }
+
+  // What the commit button turns into with nothing to commit: Sync Changes (pull, then push) or
+  // Publish Branch (push -u), as in VS Code. Null when the branch is up to date.
+  syncAction() {
+    const s = this.sync;
+    if (!s || this.files.length || this.message.trim() || this.mergeMsg) return null;
+    if (s.publish) return { label: tr("publishBranch"), busy: tr("publishing"), tip: tr("publishTip", { branch: s.branch, remote: s.publish }) };
+    if (!s.ahead && !s.behind) return null;
+    const counts = [s.ahead ? `${s.ahead}↑` : "", s.behind ? `${s.behind}↓` : ""].filter(Boolean).join(" ");
+    return { label: `${tr("syncChanges")} ${counts}`, busy: tr("syncing"), tip: tr("syncTip", { upstream: s.upstream }) };
+  }
+
+  syncChanges(cx) {
+    const s = this.sync;
+    if (!s || !this.root || this.busy) return;
+    const root = this.root, on = this.on, context = this.context;
+    this.busy = true; this.note = null; cx.notify();
+    cx.spawn(async cx => {
+      // No terminal to ask for a password in: git fails with its message instead of waiting.
+      const run = async args => {
+        const r = await exec("env", ["GIT_TERMINAL_PROMPT=0", "git", ...args], { cwd: root, on, timeout: 120000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        return r.stdout.trim();
+      };
+      try {
+        if (s.publish) await run(["push", "-u", s.publish, s.branch]);
+        else {
+          if (s.behind) await run(["pull", "--no-edit"]);
+          if (Number(await run(["rev-list", "--count", "@{u}..HEAD"])) > 0) await run(["push"]);
+        }
+      } catch (e) { if (this.current(context)) this.note = tr(s.publish ? "publishFailed" : "syncFailed", { error: e?.message ?? e }); }
+      finally { this.busy = false; this.refresh(cx, true); cx.notify(); }
+    });
+  }
+
   commit(cx) {
     if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
-    const root = this.root, on = this.on, context = this.context, message = this.message.trim();
+    const typed = this.message.trim(), m = this.mergeMsg;
+    // The pre-filled first line stands for MERGE_MSG's whole message (its body too).
+    const root = this.root, on = this.on, context = this.context, message = m && typed === m.subject ? m.full : typed;
     this.busy = true; this.note = null;
     cx.spawn(async (cx) => {
       try {
@@ -618,6 +739,13 @@ export default class Changes extends View {
     if (staged.length) out.push({ key: "staged", label: tr("stagedChanges"), files: staged });
     if (changes.length) out.push({ key: "changes", label: tr("changesGroup"), files: changes });
     return out;
+  }
+
+  // A group's files in display order (as a list or as a tree), folded folders included.
+  secOrder(sec) {
+    const g = this.groups().find(g => g.key === sec);
+    if (!g) return [];
+    return this.asTree() ? this.treeRows(g.files, g.key).order : g.files;
   }
 
   // The visible rows (group headers, folders, files) and every file in display order ({ f, sec }),
@@ -824,6 +952,7 @@ export default class Changes extends View {
     else this.refreshIfDue(cx);
     const t = theme(), size = settings().font_size, add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
+    const syncing = this.root ? this.syncAction() : null;
     if (this.edit && this.edit.path !== this.open && !this.edit.dirty) { this.edit.ed.release(); this.edit = null; }
     const bare = props()?.bare === true;
     const listRows = this.tree().rows; this.listCount = listRows.length;
@@ -877,9 +1006,17 @@ export default class Changes extends View {
         .when(this.openSec !== "staged", el => el.child(div().id("changes-edit").px(8).py(1).rounded(6).cursor_pointer().hover(s => s.bg(t.hover)).text_color(t.muted)
           .on_click((_e, cx) => { this.hunks = !this.hunks; if (this.hunks) this.closeEdit(); else this.startEdit(cx); cx.notify(); })
           .child(this.hunks ? tr("fullFile") : tr("changesOnly"))))))
-      .when(Boolean(this.edit) && this.edit?.path === this.open, el => el.child(v_flex().flex_1().min_h(0)
-        .child(this.edit.ed.render(t, { font_family: settings().font_family ?? "JetBrains Mono", font_size: size }, this.editColors(), new Set(), { onSave: cx => this.saveEdit(cx) }))))
-      .when(!(this.edit && this.edit.path === this.open), el => {
+      .when(Boolean(this.edit) && this.edit?.path === this.open, el => el.child(v_flex().flex_1().min_h(0).relative()
+        .child(this.merge
+          ? this.merge.render(t, { font_family: settings().font_family ?? "JetBrains Mono", font_size: size }, this.editColors())
+          : this.edit.ed.render(t, { font_family: settings().font_family ?? "JetBrains Mono", font_size: size }, this.editColors(), new Set(), { onSave: cx => this.saveEdit(cx) }))
+        // A file with conflict markers: VS Code's "Resolve in Merge Editor".
+        .when(!this.merge && Boolean(this.edit?.conflicted && this.edit.ed.conflicts?.length), el =>
+          el.child(resolveButton("changes-merge", t, cx => this.openMerge(cx))))))
+      // The merge editor opened from "Changes only" takes the diff's place.
+      .when(Boolean(this.merge) && !(this.edit && this.edit.path === this.open), el => el.child(v_flex().flex_1().min_h(0).relative()
+        .child(this.merge.render(t, { font_family: settings().font_family ?? "JetBrains Mono", font_size: size }, this.editColors()))))
+      .when(!this.merge && !(this.edit && this.edit.path === this.open), el => {
         if (this.diffX > this.diffMaxX(size)) this.diffX = this.diffMaxX(size);
         return el.child(div().id("changes-diff-area").flex_1().min_h(0).relative().overflow_hidden().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
         .on_size_change((s, cx) => {
@@ -901,7 +1038,15 @@ export default class Changes extends View {
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? tr("committing") : tr("commit"))))
+        .child(syncing
+          ? div().id("sync").h(32).px(14).flex().items_center().rounded(8).bg(t.accent).text_color("#ffffff").text_size(12).tooltip(syncing.tip)
+            .when(this.busy, e => e.opacity(0.6)).when(!this.busy, e => e.cursor_pointer().hover(s => s.opacity(0.88)).on_click((_e, cx) => this.syncChanges(cx)))
+            .child(this.busy ? syncing.busy : syncing.label)
+          : div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.accent : t.raised).text_color(enabled ? "#ffffff" : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer().hover(s => s.opacity(0.88))).on_click((_e, cx) => this.commit(cx)).child(this.busy ? tr("committing") : tr("commit"))))
+      // "Changes only" with conflict markers: drawn here, outside the diff area, whose monospace font it
+      // would inherit; 67 = above the commit bar (53) + the same 14 as in the full-file editor.
+      .when(Boolean(!this.merge && this.open && this.conflictDisk?.path === this.open && !(this.edit && this.edit.path === this.open)), el =>
+        el.child(resolveButton("changes-merge-diff", t, cx => this.openMerge(cx), 67)))
       .when(Boolean(this.edit?.conflict) && this.edit?.path === this.open, el => el.child(conflictBanner("changes-conflict", t, this.open.split("/").pop(), {
         busy: this.edit.saving, overwrite: cx => this.saveEdit(cx, true), discard: cx => this.reloadEdit(cx),
         dismiss: cx => { this.edit.conflict = false; cx.notify(); }, bottom: 64 })))

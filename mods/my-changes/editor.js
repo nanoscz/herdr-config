@@ -24,6 +24,10 @@ export class CodeEditor {
     // decorate(lines) → { added: Set<line>, removed: Map<line, runs[][]> } draws a diff around the text:
     // added lines green, removed lines (read-only, before `line`) red. Recomputed after each change.
     this.decorate = decorate; this.deco = null; this.decoVersion = -1; this.version = 0; this.view = null;
+    // blocks(lines) → [{ start, end, bg, lens }] (set after construction): lines [start, end) get `bg`,
+    // and a block with `lens` ([{ label, run(cx)?, tip? }]) gets a row of links above `start`
+    // (merge conflicts: Accept Current / Incoming…). Recomputed after each change, or on redecorate().
+    this.blocks = null; this.blockList = null; this.blockVersion = -1;
     this.lines = text.replace(/\r\n?/g, "\n").split("\n");
     this.crlf = /\r\n/.test(text);
     this.readonly = readonly;
@@ -76,20 +80,30 @@ export class CodeEditor {
     }
     this.redo = []; this.lastKind = kind; this.lastAt = now;
   }
+  /** Recomputes the diff and the blocks on the next draw (their inputs changed outside the text). */
+  redecorate() { this.decoVersion = -1; this.blockVersion = -1; this.view = null; }
   changed() { this.rows = null; this.chunks.clear(); this.stats = null; this.goal = null; this.version++; this.view = null; this.onChange?.(); }
   // Display rows: buffer lines, plus the removed lines of the diff between them.
   layout() {
     if (this.decorate && this.decoVersion !== this.version) { this.deco = this.decorate(this.lines); this.decoVersion = this.version; this.view = null; }
-    if (!this.deco) return null;
+    if (this.blocks && this.blockVersion !== this.version) { this.blockList = this.blocks(this.lines); this.blockVersion = this.version; this.view = null; }
+    if (!this.deco && !this.blockList?.length) return null;
     if (!this.view) {
-      const view = [], toView = [], removed = this.deco.removed, added = this.deco.added;
+      const view = [], toView = [], removed = this.deco?.removed ?? new Map(), added = this.deco?.added ?? new Set();
+      const lensAt = new Map(), lineBg = new Map(), lenses = [];
+      for (const b of this.blockList ?? []) {
+        if (b.lens) lensAt.set(b.start, [...(lensAt.get(b.start) ?? []), b]);
+        if (b.bg) for (let i = b.start; i < b.end; i++) lineBg.set(i, b.bg);
+      }
       for (let i = 0; i <= this.lines.length; i++) {
         for (const runs of removed.get(i) ?? []) view.push({ runs });
+        for (const block of lensAt.get(i) ?? []) { lenses.push(view.length); view.push({ lens: block }); }
         if (i < this.lines.length) { toView[i] = view.length; view.push({ line: i }); }
       }
       // Blocks of consecutive changed rows, with their line ranges in the old text and in the buffer.
       const hunks = []; let cur = null, oi = 0, nj = 0;
       view.forEach((r, v) => {
+        if (r.lens) return; // a block's links are not part of the diff
         const changed = r.line === undefined || added.has(r.line);
         if (changed) cur ??= { v0: v, oldStart: oi, newStart: nj };
         else if (cur) { hunks.push({ ...cur, v1: v, oldEnd: oi, newEnd: nj }); cur = null; }
@@ -97,7 +111,7 @@ export class CodeEditor {
         else { if (!added.has(r.line)) oi++; nj++; }
       });
       if (cur) hunks.push({ ...cur, v1: view.length, oldEnd: oi, newEnd: nj });
-      this.view = { rows: view, toView, hunks };
+      this.view = { rows: view, toView, hunks, lenses, lineBg };
     }
     return this.view;
   }
@@ -380,6 +394,10 @@ export class CodeEditor {
             const out = [];
             for (let v = range.start; v < range.end; v++) {
               const entry = view ? view.rows[v] : null;
+              if (entry?.lens) { // a block's links: drawn over the list by drawLenses (rows can't take clicks)
+                out.push(div().w_full().h(lh).bg(entry.lens.lensBg ?? t.background));
+                continue;
+              }
               if (entry && entry.line === undefined) { // a removed line (read-only)
                 out.push(h_flex().relative().w_full().h(lh).items_center().whitespace_nowrap().overflow_hidden().bg(removedBg)
                   .child(div().w(gutter).flex_none().text_right().pr(16).text_color(t.dim).child("−"))
@@ -389,9 +407,10 @@ export class CodeEditor {
               }
               const i = entry ? entry.line : v;
               const line = this.lines[i] ?? "";
-              const added = view && this.deco.added.has(i);
+              const added = Boolean(view && this.deco?.added.has(i)), blockBg = view?.lineBg.get(i);
               let row = h_flex().relative().w_full().h(lh).items_center().whitespace_nowrap().overflow_hidden();
               if (added) row = row.bg(addedBg);
+              else if (blockBg) row = row.bg(blockBg);
               else if (focused && i === cur.line && !r) row = row.bg(curLineBg);
               if (r && i >= r[0].line && i <= r[1].line) {
                 const a = i === r[0].line ? vcol(line, r[0].col) : 0, b = i === r[1].line ? vcol(line, r[1].col) : vcol(line, line.length) + 1;
@@ -408,7 +427,29 @@ export class CodeEditor {
             return out;
           }).track_scroll(this.scroll).h_full())))
       .children(this.drawBars(t, count, lh, gutter, textW))
-      .children(this.drawHunkActions(t, lh));
+      .children(this.drawHunkActions(t, lh))
+      .children(this.drawLenses(t, lh, gutter));
+  }
+
+  // The blocks' links (e.g. Accept Current Change | Accept Incoming Change), on their own row above
+  // each block, like VS Code's CodeLens. A link without `run` is a plain label.
+  drawLenses(t, lh, gutter) {
+    if (!this.view?.lenses.length || !this.viewH) return [];
+    const top = this.scroll.offset().y;
+    return this.view.lenses.filter(v => (v + 1) * lh > top && v * lh < top + this.viewH).map(v => {
+      const block = this.view.rows[v].lens, parts = [];
+      block.lens.forEach((link, k) => {
+        if (k) parts.push(div().flex_none().px(4).text_color(t.dim).child("|"));
+        parts.push(div().id(`lens-${v}-${k}`).flex_none().text_color(link.color ?? t.muted)
+          .when(Boolean(link.tip), el => el.tooltip(link.tip))
+          .when(Boolean(link.run), el => el.cursor_pointer().hover(s => s.text_color(t.foreground))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); link.run(cx); cx.notify(); }))
+          .child(link.label));
+      });
+      return h_flex().id(`lens-${v}`).absolute().left(gutter).right(BAR).top(v * lh - top).h(lh).items_center()
+        .overflow_hidden().whitespace_nowrap().text_size(11.5).children(parts);
+    });
   }
 
   hunkAt(v) { return this.view?.hunks.find(h => v >= h.v0 && v < h.v1) ?? null; }

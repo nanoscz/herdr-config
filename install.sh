@@ -23,7 +23,7 @@ for m in my-files my-changes my-sheet-tabs my-sheet-side; do
   mkdir -p "$HOME_DIR/mods/$m"; cp -R "$REPO/mods/$m/." "$HOME_DIR/mods/$m/"
 done
 # A mod can't import files from another mod: my-changes and the bars carry copies of my-files' shared files.
-cp "$REPO/mods/my-files/editor.js" "$REPO/mods/my-files/highlight.js" "$REPO/mods/my-files/scrollbar.js" "$REPO/mods/my-files/i18n.js" "$REPO/mods/my-files/icons.js" "$REPO/mods/my-files/material-icons.js" "$REPO/mods/my-files/ui.js" "$HOME_DIR/mods/my-changes/"
+cp "$REPO/mods/my-files/editor.js" "$REPO/mods/my-files/highlight.js" "$REPO/mods/my-files/scrollbar.js" "$REPO/mods/my-files/i18n.js" "$REPO/mods/my-files/icons.js" "$REPO/mods/my-files/material-icons.js" "$REPO/mods/my-files/ui.js" "$REPO/mods/my-files/merge.js" "$HOME_DIR/mods/my-changes/"
 for m in my-sheet-tabs my-sheet-side; do cp "$REPO/mods/my-files/i18n.js" "$HOME_DIR/mods/$m/"; done
 [ -d "$BACKUP" ] && echo "Previous files backed up to: $BACKUP"
 echo "Installed in $HOME_DIR"

@@ -16,7 +16,7 @@ for m in my-files my-changes my-sheet-tabs my-sheet-side; do
     case "$(basename "$f")" in gpui-kit.d.ts) ;; *) cp -R "$f" "$REPO/mods/$m/" ;; esac
   done
 done
-for f in editor.js highlight.js scrollbar.js i18n.js icons.js material-icons.js ui.js; do
+for f in editor.js highlight.js scrollbar.js i18n.js icons.js material-icons.js ui.js merge.js; do
   cmp -s "$REPO/mods/my-files/$f" "$REPO/mods/my-changes/$f" || echo "Warning: $f differs between my-files and my-changes."
 done
 for m in my-sheet-tabs my-sheet-side; do

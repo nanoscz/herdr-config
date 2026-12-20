@@ -22,6 +22,9 @@ staging, all available in English or Spanish.
 - Highlighting for JS/TS, CSS/SCSS, HTML, JSON, Markdown, YAML, TOML, shell, Dockerfile, Python, Go, Rust,
   Java/Kotlin, C/C++, C#, PHP, Ruby, Swift, Lua, SQL and more; anything else opens as plain text.
 - Search by file name in the header (*Quick Open* style), with results as a list or a tree.
+- Git status in the tree, like VS Code: names colored by state (**A** new/untracked, **M** modified,
+  **D** deleted, **U** conflict, with a tooltip), a dot on folders that hold changes, and git-ignored
+  files and folders dimmed. Search results are colored too.
 - Browser-like history: ← / →, mouse back/forward buttons, and a 🏠 button to return to the project root.
 - Breadcrumbs for the open file, *Collapse* / *Expand folders* buttons, and a **VS Code ↗** button.
 - Right-click menu on the tree: New File / New Folder, Cut / Copy / Paste, Copy Path / Copy Relative Path,
@@ -37,6 +40,23 @@ staging, all available in English or Spanish.
 - **↺ Discard All Changes** on the *Changes* group, and **↺** per file (both ask first): tracked files go back to their staged or
   committed version, untracked files go to the Trash. Staged changes and conflicted files are left alone.
 - List or tree view (with compacted folders); ← / → move between files.
+- During a cherry-pick, merge or revert, the commit box is pre-filled with git's message (`MERGE_MSG`).
+- With nothing to commit, the **Commit** button becomes **Sync Changes N↑ M↓** (pull, then push) or
+  **Publish Branch** (`push -u`) when the branch has no upstream, like VS Code. Counts are as of the last
+  fetch; git never prompts for a password here (it fails with its message instead).
+
+### Merge conflicts (Files and Changes, `mods/my-files/merge.js`)
+
+- Each `<<<<<<<` / `=======` / `>>>>>>>` block is colored (current green, incoming blue) with
+  **Accept Current Change | Accept Incoming Change | Accept Both Changes** above it
+  (undoable with ⌘Z; save with ⌘S).
+- **Resolve in Merge Editor** (bottom right) opens VS Code's merge editor: *Incoming*
+  and *Current* side by side, the *Result* under them. Per conflict: *Accept Incoming / Current*,
+  *Accept Combination* and *Ignore*; ✓ in a pane's header accepts all of that side, ↺ resets everything.
+  A conflict with nothing accepted shows its common ancestor (*No Changes Accepted*).
+- **Complete Merge** saves the file and stages it (`git add`); with conflicts left, it asks first.
+  The Result is read-only: hand edits go in the normal editor afterwards.
+- In Changes, conflicted files open without the diff (only the conflicts).
 
 ### Everything else
 
@@ -129,7 +149,7 @@ in `mods/my-files/`:
 
 | File | Copied to |
 |---|---|
-| `editor.js`, `highlight.js`, `scrollbar.js`, `icons.js`, `material-icons.js`, `ui.js` | `my-changes/` |
+| `editor.js`, `highlight.js`, `scrollbar.js`, `icons.js`, `material-icons.js`, `ui.js`, `merge.js` | `my-changes/` |
 | `i18n.js` | `my-changes/`, `my-sheet-tabs/`, `my-sheet-side/` |
 
 Edit the one in `my-files/`: `install.sh` always copies it to the others, and `backup.sh` warns if they differ.
