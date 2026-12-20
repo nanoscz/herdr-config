@@ -617,6 +617,20 @@ export default class Files extends View {
       if (isSaveConflict(e) && this.file === path) this.conflict = true;
       else notify({ title: tr("couldNotSave"), body: `${path}: ${String(e?.message ?? e)}` });
     } finally { this.saving = false; cx.notify(); }
+    if (!this.conflict) this.focusEditor(path, cx);
+  }
+
+  // After a save the keyboard goes back to the file (not to the terminal), once the panels have
+  // redrawn: the save re-renders every mod (the tab bar's dot), which can move the keyboard away.
+  focusEditor(path, cx) {
+    cx.spawn(async cx => {
+      for (const wait of [0, 60, 200]) {
+        await cx.sleep(wait);
+        if (this.file !== path) return;
+        if (this.ed && this.mode === "view") this.ed.focus.focus(); else this.code?.focus();
+        cx.notify();
+      }
+    });
   }
 
   // The disk's version wins: drop the edits and load the file again.

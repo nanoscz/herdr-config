@@ -459,6 +459,10 @@ export default class Changes extends View {
       if (isSaveConflict(e)) edit.conflict = true;
       else notify({ title: tr("couldNotSave"), body: `${edit.path}: ${String(e?.message ?? e)}` });
     } finally { edit.saving = false; cx.notify(); }
+    // The keyboard goes back to the file after a save (not to the terminal), once the panels have redrawn.
+    if (!edit.conflict) cx.spawn(async cx => {
+      for (const wait of [0, 60, 200]) { await cx.sleep(wait); if (this.edit !== edit) return; edit.ed.focus.focus(); cx.notify(); }
+    });
   }
 
   // The disk's version wins: drop the edits and open the file again from disk.
