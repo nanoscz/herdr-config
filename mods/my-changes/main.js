@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, ScrollHandle, v_resizable, resizable_panel } from "gpui-base";
-import { AutoBars } from "./scrollbar.js";
+import { v_flex, h_flex, InputState, Input, v_virtual_list, ScrollHandle, VirtualListScrollHandle, v_resizable, resizable_panel } from "gpui-base";
+import { AutoBars, BAR } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import { iconButton } from "./ui.js";
 
@@ -141,6 +141,9 @@ export default class Changes extends View {
     // The file list's rounded scrollbar (scrollbar.js): shows while it scrolls, then fades.
     this.listScroll = ScrollHandle.new(); this.listBars = new AutoBars();
     cx.timer.every(50, cx => { if (this.listBars.tick(this.listScroll.offset().y)) cx.notify(); });
+    // The diff gets the same rounded bars as the Files editor; its horizontal scroll is ours (diffX).
+    this.diffScroll = VirtualListScrollHandle.new(); this.diffBars = new AutoBars(); this.diffX = 0; this.diffW = 0; this.diffH = 0;
+    cx.timer.every(50, cx => { if (this.diffBars.tick({ x: this.diffX, y: this.diffScroll.offset().y })) cx.notify(); });
   }
 
   refreshIfDue(cx) {
@@ -321,7 +324,7 @@ export default class Changes extends View {
   }
 
   setLines(lines) {
-    this.rows = diffRows(lines);
+    this.rows = diffRows(lines); this.diffX = 0;
     const ext = langOf(this.open ?? "");
     this.colors = null;
     if (supported(ext)) { this.colors = codeColors(theme()); highlightDiff(this.rows, this.colors, ext); }
@@ -504,6 +507,31 @@ export default class Changes extends View {
       finally { this.busy = false; this.refresh(cx, true); cx.notify(); }
     });
     cx.notify();
+  }
+
+  // Width of the widest diff row: line number, gap, +/− mark, gap, text and a little air.
+  diffWidth(size) { return this.gutter(size) + 22 + Math.ceil(this.longest * charWidth(size)) + 20; }
+  diffMaxX(size) { return Math.max(0, this.diffWidth(size) - this.diffW); }
+  setDiffX(x, size) { this.diffX = Math.max(0, Math.min(this.diffMaxX(size), x)); }
+  diffToRow(row) { this.diffScroll.scroll_to_item(Math.max(0, Math.min(this.rows.length - 1, row)), "top"); }
+
+  // Rounded scrollbars (scrollbar.js), like the Files editor: only when the diff doesn't fit, and only while active.
+  diffBarsView(t, size) {
+    const W = this.diffW, H = this.diffH, lh = rowHeight(size);
+    if (!W || !H) return [];
+    const contentH = this.rows.length * lh, maxX = this.diffMaxX(size), needY = contentH > H + 1, needX = maxX > 0;
+    const off = this.diffScroll.offset().y, rows = Math.max(1, Math.floor(H / lh) - 1);
+    return [
+      this.diffBars.bar("changes-diff-vbar", "y", t, {
+        length: H - (needX ? BAR + 2 : 0), view: H, content: contentH, offset: off,
+        onTo: y => this.diffToRow(Math.round(y / lh)),
+        onPage: dir => this.diffToRow(Math.floor(off / lh) + dir * rows),
+      }),
+      this.diffBars.bar("changes-diff-hbar", "x", t, {
+        length: W - (needY ? BAR + 2 : 0), view: W, content: W + maxX, offset: this.diffX,
+        onTo: x => this.setDiffX(x, size), onPage: dir => this.setDiffX(this.diffX + dir * W * 0.9, size),
+      }),
+    ].filter(Boolean);
   }
 
   gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 2; }
@@ -735,12 +763,25 @@ export default class Changes extends View {
           .child(this.hunks ? tr("fullFile") : tr("changesOnly"))))))
       .when(Boolean(this.edit) && this.edit?.path === this.open, el => el.child(v_flex().flex_1().min_h(0)
         .child(this.edit.ed.render(t, { font_family: settings().font_family ?? "JetBrains Mono", font_size: size }, this.editColors(), new Set(), { onSave: cx => this.saveEdit(cx) }))))
-      .when(!(this.edit && this.edit.path === this.open), el => el.child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        .child(div().id("changes-diff-x").size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(Math.max(300, this.longest * charWidth(size) + this.gutter(size) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
-            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
-        .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
-        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))))))))
+      .when(!(this.edit && this.edit.path === this.open), el => {
+        if (this.diffX > this.diffMaxX(size)) this.diffX = this.diffMaxX(size);
+        return el.child(div().id("changes-diff-area").flex_1().min_h(0).relative().overflow_hidden().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+        .on_size_change((s, cx) => {
+          const zoom = settings().zoom || 1, w = s.width / zoom, h = s.height / zoom;
+          if (w !== this.diffW || h !== this.diffH) { this.diffW = w; this.diffH = h; cx.notify(); }
+        })
+        // Sideways wheel (trackpad, or Shift + wheel) moves the diff horizontally, as in the Files editor.
+        .on_scroll_wheel((e, cx) => {
+          const dx = e.modifiers?.shift && !e.delta.x ? e.delta.y : e.delta.x;
+          if (dx && this.diffMaxX(size) > 0) { const before = this.diffX; this.setDiffX(this.diffX - dx, size); if (this.diffX !== before) { this.diffBars.poke(); cx.notify(); } }
+        })
+        .on_mouse_move((e, cx) => { if (this.diffBars.mouseMove(e)) cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => { if (this.diffBars.mouseUp()) cx.notify(); })
+        .child(div().size_full().overflow_hidden()
+          .child(div().ml(-this.diffX).w(Math.max(this.diffW, this.diffWidth(size))).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
+            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).track_scroll(this.diffScroll).size_full())))
+        .children(this.diffBarsView(t, size))
+        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))); })))))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
