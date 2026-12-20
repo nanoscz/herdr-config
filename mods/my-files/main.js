@@ -5,7 +5,7 @@ import { highlight, JS_EXTS, ONE_DARK, declaredFunctions, importedNames, support
 import { v_flex, h_flex, Editor, EditorState, Scrollbar, ScrollHandle, InputState, Input } from "gpui-base";
 import { AutoBars } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
-import { iconButton } from "./ui.js";
+import { iconButton, conflictBanner, isSaveConflict, confirmDialog } from "./ui.js";
 import * as ops from "./fileops.js";
 
 // Tree row height: VS Code's explorer (22px) + 20%.
@@ -129,6 +129,8 @@ export default class Files extends View {
     this.refresh(cx);
     cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c === "save") await this.save(cx); if (c === "search") this.focusSearch(cx); cx.notify(); } });
     cx.timer.every(500, cx => this.refreshIfDue(cx));
+    // Unsaved edits, for the dot on the tab bar's Files button (my-sheet-tabs). Written only when it changes.
+    cx.timer.every(250, () => { const d = Boolean(this.dirty); if (Boolean(shared("files.dirty")) !== d) setShared("files.dirty", d); });
     // The file list's own rounded scrollbar: show it while it scrolls, then fade it.
     this.treeScroll = ScrollHandle.new(); this.treeBars = new AutoBars(); this.treeCount = 0;
     cx.timer.every(50, cx => { if (!this.file && this.treeBars.tick(this.treeScroll.offset().y)) cx.notify(); });
@@ -205,11 +207,11 @@ export default class Files extends View {
   // With a file open the header shows its path as a breadcrumb (like VS Code): a folder opens the
   // tree there, the file name stays put.
   breadcrumb(t) {
-    const parts = this.file.split("/"), name = (this.dirty ? "● " : "") + parts.pop();
+    const parts = this.file.split("/"), name = parts.pop();
     const sep = () => svg("mods/my-files/chevron-right.svg").size(11).flex_none().text_color(t.dim);
     // Fit by estimate (proportional text ≈ 7px a character at 12.5px): keep the folders nearest the file,
     // fold the leading ones into "…" (which opens the deepest of them), like VS Code.
-    const room = (this.crumbW ?? 400) - 4, folderW = p => p.length * 7 + 6 + 13, nameW = name.length * 7 + 27;
+    const room = (this.crumbW ?? 400) - 4, folderW = p => p.length * 7 + 6 + 13, nameW = name.length * 7 + 27 + (this.dirty ? 13 : 0);
     let used = nameW, first = parts.length;
     while (first > 0 && used + folderW(parts[first - 1]) + (first > 1 ? 30 : 0) <= room) { used += folderW(parts[first - 1]); first--; }
     const crumb = (label, path, tip) => div().id(`crumb-${path}`).flex_none().px(3).rounded(4).cursor_pointer().text_color(t.muted)
@@ -223,7 +225,10 @@ export default class Files extends View {
     for (let k = first; k < parts.length; k++) { const path = parts.slice(0, k + 1).join("/"); out.push(crumb(parts[k], path, path), sep()); }
     out.push(h_flex().flex_1().min_w(0).gap(5).items_center().px(3)
       .child(image(fileIcon(parts.length ? this.file.split("/").pop() : this.file)).size(14).flex_none())
-      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(name)));
+      .child(div().min_w(0).truncate().text_color(t.foreground).child(name))
+      // Unsaved: a small white dot after the name.
+      .when(Boolean(this.dirty), el => el.child(div().flex_none().size(7).rounded_full().bg(t.foreground).tooltip(tr("unsaved"))))
+      .child(div().flex_1()));
     return h_flex().id("files-crumbs").flex_1().min_w(0).gap(2).items_center().overflow_hidden().text_size(12.5)
       .on_size_change((size, cx) => { const w = size.width / settings().zoom; if (Math.abs(w - (this.crumbW ?? 0)) > 1) { this.crumbW = w; cx.notify(); } })
       .children(out);
@@ -598,17 +603,28 @@ export default class Files extends View {
     cx.notify();
   }
 
-  async save(cx) {
+  // `force`: the file changed on disk since it was opened, and the person chose to keep their version.
+  async save(cx, force = false) {
     if (!this.code || !this.file || this.on || this.truncated || this.saving) return;
-    const path = this.file, text = this.currentText();
-    if (text === this.original) return;
+    const path = this.file, text = this.currentText(), abs = under(this.root, path);
+    if (text === this.original && !force) return;
     this.saving = true; cx.notify();
     try {
-      await writeTextFile(under(this.root, path), text, this.original);
-      if (this.file === path) { this.original = text; this.dirty = false; }
+      const expected = force ? await readTextFile(abs) : this.original;
+      await writeTextFile(abs, text, expected);
+      if (this.file === path) { this.original = text; this.dirty = false; this.conflict = false; }
     } catch (e) {
-      notify({ title: tr("couldNotSave"), body: `${path}: ${String(e)}` });
+      if (isSaveConflict(e) && this.file === path) this.conflict = true;
+      else notify({ title: tr("couldNotSave"), body: `${path}: ${String(e?.message ?? e)}` });
     } finally { this.saving = false; cx.notify(); }
+  }
+
+  // The disk's version wins: drop the edits and load the file again.
+  reloadFromDisk(cx) {
+    const path = this.file;
+    if (!path) return;
+    this.dirty = false; this.conflict = false;
+    this.show(path, cx); cx.notify();
   }
 
   currentText() { return this.mode === "view" && this.ed ? this.ed.value() : this.code.value(); }
@@ -640,7 +656,7 @@ export default class Files extends View {
     if (this.dirty && path !== this.file) {
       notify({ title: tr("unsavedDiscarded"), body: this.file });
     }
-    this.crumbMenu = false;
+    this.crumbMenu = false; this.conflict = false;
     this.code?.release(); this.code = null; this.ed?.release(); this.ed = null; this.file = path; this.fileError = null;
     this.original = null; this.dirty = false; this.truncated = false; this.mode = "edit"; this.lines = null;
     if (!path || !cx) return;
@@ -709,21 +725,21 @@ export default class Files extends View {
 
   menuView(t) {
     const items = this.menuItems(this.menu.target), W = 250;
-    const H = 10 + items.reduce((h, it) => h + (it ? 24 : 9), 0);
+    const H = 12 + items.reduce((h, it) => h + (it ? 28 : 9), 0);
     const x = Math.max(4, Math.min(this.menu.x, (this.panelW ?? 400) - W - 4)), y = Math.max(4, Math.min(this.menu.y, (this.panelH ?? 600) - H - 4));
     const rows = items.map((it, k) => !it
-      ? div().h(9).flex_none().flex().items_center().px(6).child(div().w_full().h(1).bg(t.border))
-      : h_flex().id(`files-menu-${it.id}`).h(24).flex_none().px(10).gap(12).items_center().rounded(5)
-        .when(Boolean(it.off), el => el.text_color(t.dim))
-        .when(!it.off, el => el.cursor_pointer().hover(s => s.bg(t.accent).text_color("#ffffff"))
+      ? div().mx(7).my(4).h(1).flex_none().bg(t.border)
+      : h_flex().id(`files-menu-${it.id}`).h(28).flex_none().px(8).gap(9).items_center().justify_between().rounded(7)
+        .text_color(it.off ? t.dim : t.foreground)
+        .when(!it.off, el => el.cursor_pointer().hover(s => s.bg(t.hover))
           .on_click((_e, cx) => { this.menu = null; it.run(cx); cx.notify(); }))
         .child(div().flex_1().min_w(0).truncate().child(it.label))
-        .when(Boolean(it.keys), el => el.child(div().flex_none().opacity(0.55).text_size(12).child(it.keys))));
+        .when(Boolean(it.keys), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(it.keys))));
     return div().id("files-menu-backdrop").absolute().inset_0()
       .on_mouse_down("left", (_e, cx) => this.closeMenu(cx))
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.closeMenu(cx); })
       .child(v_flex().id("files-menu").absolute().left(x).top(y).w(W).p(5)
-        .rounded(8).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg().text_size(13)
+        .rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_lg().text_size(12.8)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
         .children(rows));
@@ -812,18 +828,12 @@ export default class Files extends View {
 
   deleteView(t) {
     const target = this.deleting, name = target.path.split("/").pop(), trash = ops.toTrash(this.on);
-    const button = (id, label, primary, run) => div().id(id).h(28).px(14).flex().items_center().rounded(6).cursor_pointer().text_size(12.5)
-      .when(primary, el => el.bg(t.accent).text_color("#ffffff")).when(!primary, el => el.bg(t.raised).hover(s => s.bg(t.hover)))
-      .on_click((_e, cx) => run(cx)).child(label);
-    return div().id("files-delete-backdrop").absolute().inset_0().flex().items_center().justify_center().bg("#00000055")
-      .on_mouse_down("left", (_e, cx) => { this.deleting = null; cx.notify(); })
-      .child(v_flex().id("files-delete").w(320).p(16).gap(10).rounded(10).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(div().font_semibold().child(tr(target.dir ? "deleteFolderConfirm" : "deleteFileConfirm", { name })))
-        .child(div().text_size(12).text_color(t.muted).child(tr(trash ? "deleteToTrash" : "deleteForever")))
-        .child(h_flex().gap(8).justify_end().pt(4)
-          .child(button("files-delete-cancel", tr("cancel"), false, cx => { this.deleting = null; this.treeFocus.focus(); cx.notify(); }))
-          .child(button("files-delete-ok", tr(trash ? "moveToTrash" : "deleteItem"), true, cx => this.confirmDelete(cx)))));
+    const cancel = cx => { this.deleting = null; this.treeFocus.focus(); cx.notify(); };
+    return confirmDialog("files-delete", t, {
+      title: tr(target.dir ? "deleteFolderConfirm" : "deleteFileConfirm", { name }),
+      lines: [tr(trash ? "deleteToTrash" : "deleteForever")],
+      cancel, confirm: cx => this.confirmDelete(cx), confirmLabel: tr(trash ? "moveToTrash" : "deleteItem"),
+    });
   }
 
   // Runs a file operation, then reloads the folders it touched (and opens `open`, a new file).
@@ -1048,6 +1058,9 @@ export default class Files extends View {
         : this.code
         ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0).when(Boolean(this.baseColor()), el => el.text_color(this.baseColor()))
         : div().p(12).text_color(t.dim).child(this.fileError || tr("loadingFile"))))
+      .when(Boolean(this.file && this.conflict), el => el.child(conflictBanner("files-conflict", t, this.file.split("/").pop(), {
+        busy: this.saving, overwrite: cx => this.save(cx, true), discard: cx => this.reloadFromDisk(cx),
+        dismiss: cx => { this.conflict = false; cx.notify(); } })))
       .when(Boolean(this.file && this.crumbMenu), el => el.child(this.crumbMenuView(t, bare ? 32 : 40)))
       .when(Boolean(this.menu) && this.canMutate(), el => el.child(this.menuView(t)))
       .when(Boolean(this.deleting), el => el.child(this.deleteView(t)));

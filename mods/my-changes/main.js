@@ -2,7 +2,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list, ScrollHandle, VirtualListScrollHandle } from "gpui-base";
 import { AutoBars, BAR } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
-import { iconButton } from "./ui.js";
+import { iconButton, conflictBanner, isSaveConflict, confirmDialog } from "./ui.js";
 
 // List row height, the same as the Files tree: VS Code's 22px + 20%.
 const ROW = 26;
@@ -218,7 +218,7 @@ export default class Changes extends View {
       try {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
         if (!this.current(context)) return;
-        if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = tr("notGit"); return; }
+        if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = tr("notGit"); this.publishCount(0); return; }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         this.watch(root, context, cx);
         const scan = await repoStatus(root, on, request, cx, () => this.context === context);
@@ -264,6 +264,7 @@ export default class Changes extends View {
         }
         if (!this.current(context)) return;
         this.root = root; this.on = on; this.hasHead = hasHead; this.files = files; this.limited = entries.length > 1000; this.error = null;
+        this.publishCount(entries.length);
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
         // The first file's diff shows until you pick another.
         if (!this.open && !this.closed && files.length) { this.open = files[0].path; this.openSec = null; }
@@ -443,18 +444,28 @@ export default class Changes extends View {
     });
   }
 
-  async saveEdit(cx) {
+  // `force`: the file changed on disk since it was opened, and the person chose to keep their version.
+  async saveEdit(cx, force = false) {
     const edit = this.edit;
-    if (!edit || !edit.dirty || edit.saving) return;
-    const text = edit.ed.value();
+    if (!edit || (!edit.dirty && !force) || edit.saving) return;
+    const text = edit.ed.value(), abs = `${this.root}/${edit.path}`;
     edit.saving = true; cx.notify();
     try {
-      await writeTextFile(`${this.root}/${edit.path}`, text, edit.disk);
-      edit.disk = text; edit.dirty = false;
+      const expected = force ? await readTextFile(abs, { on: this.on }) : edit.disk;
+      await writeTextFile(abs, text, expected);
+      edit.disk = text; edit.dirty = false; edit.conflict = false;
       this.refresh(cx, true);
     } catch (e) {
-      notify({ title: tr("couldNotSave"), body: `${edit.path}: ${String(e)}` });
+      if (isSaveConflict(e)) edit.conflict = true;
+      else notify({ title: tr("couldNotSave"), body: `${edit.path}: ${String(e?.message ?? e)}` });
     } finally { edit.saving = false; cx.notify(); }
+  }
+
+  // The disk's version wins: drop the edits and open the file again from disk.
+  reloadEdit(cx) {
+    const edit = this.edit;
+    if (!edit) return;
+    edit.dirty = false; this.closeEdit(); this.startEdit(cx); cx.notify();
   }
 
   // The mouse's back / forward buttons and the ← / → buttons step through the changed files in list
@@ -591,6 +602,10 @@ export default class Changes extends View {
   // "list" (default) or "tree", remembered across restarts.
   asTree() { return shared("changes.view") === "tree"; }
 
+  // How many files changed, for the badge on the tab bar's Changes button (my-sheet-tabs).
+  // Written only when it changes: every mod re-renders on a shared write.
+  publishCount(n) { if (shared("changes.count") !== n) setShared("changes.count", n); }
+
   // The group a file is shown from when nothing says otherwise: "Changes" first, like VS Code.
   secOf(f) { return !f ? null : f.unstaged ? "changes" : f.staged ? "staged" : null; }
 
@@ -714,23 +729,16 @@ export default class Changes extends View {
   }
 
   discardView(t) {
-    const { tracked, untracked } = this.discardPlan(), trash = !this.on && window()?.platform === "macos";
-    const button = (id, label, primary, run) => div().id(id).h(28).px(14).flex().items_center().rounded(6).cursor_pointer().text_size(12.5)
-      .when(primary, el => el.bg(t.accent).text_color("#ffffff")).when(!primary, el => el.bg(t.raised).hover(s => s.bg(t.hover)))
-      .on_click((_e, cx) => run(cx)).child(label);
+    const { tracked, untracked } = this.discardPlan(), trash = !this.on && window()?.platform === "macos", one = this.discarding?.path;
     const lines = [];
     if (tracked.length) lines.push(tr("discardTracked", { n: tracked.length }));
     if (untracked.length) lines.push(tr(trash ? "discardUntrackedTrash" : "discardUntrackedForever", { n: untracked.length }));
     lines.push(tr("discardKeepsStaged"));
-    return div().id("changes-discard-backdrop").absolute().inset_0().flex().items_center().justify_center().bg("#00000055")
-      .on_mouse_down("left", (_e, cx) => { this.discarding = null; cx.notify(); })
-      .child(v_flex().id("changes-discard").w(340).p(16).gap(8).rounded(10).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(div().font_semibold().child(this.discarding?.path ? tr("discardFileConfirm", { name: this.discarding.path.split("/").pop() }) : tr("discardAllConfirm")))
-        .children(lines.map(line => div().text_size(12).text_color(t.muted).child(line)))
-        .child(h_flex().gap(8).justify_end().pt(6)
-          .child(button("changes-discard-cancel", tr("cancel"), false, cx => { this.discarding = null; cx.notify(); }))
-          .child(button("changes-discard-ok", tr(this.discarding?.path ? "discardFile" : "discardAll"), true, cx => this.discardAll(cx)))));
+    return confirmDialog("changes-discard", t, {
+      title: one ? tr("discardFileConfirm", { name: one.split("/").pop() }) : tr("discardAllConfirm"), lines,
+      cancel: cx => { this.discarding = null; cx.notify(); },
+      confirm: cx => this.discardAll(cx), confirmLabel: tr(one ? "discardFile" : "discardAll"),
+    });
   }
 
   // A small square button inside a row; it does not open or fold the row.
@@ -856,7 +864,9 @@ export default class Changes extends View {
         .child(v_flex().flex_1().min_h(0).overflow_hidden()
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(tr("changesLimited"))))
       .when(Boolean(this.open) && !this.on, el => el.child(h_flex().flex_none().h(30).px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(12)
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child((this.edit?.dirty ? "● " : "") + (this.open ?? "")))
+        .child(div().min_w(0).truncate().text_color(t.dim).child(this.open ?? ""))
+        .when(Boolean(this.edit?.dirty), el => el.child(div().flex_none().size(7).rounded_full().bg(t.foreground)))
+        .child(div().flex_1())
         .when(Boolean(this.edit?.dirty), el => el.child(div().id("changes-save").px(8).py(1).rounded(6).cursor_pointer().bg(t.hover)
           .on_click((_e, cx) => { this.saveEdit(cx); }).child(this.edit?.saving ? tr("saving") : tr("save"))))
         .when(this.openSec === "staged", el => el.child(div().px(8).py(1).text_color(t.dim).child(tr("stagedReadOnly"))))
@@ -888,6 +898,9 @@ export default class Changes extends View {
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
         .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? tr("committing") : tr("commit"))))
+      .when(Boolean(this.edit?.conflict) && this.edit?.path === this.open, el => el.child(conflictBanner("changes-conflict", t, this.open.split("/").pop(), {
+        busy: this.edit.saving, overwrite: cx => this.saveEdit(cx, true), discard: cx => this.reloadEdit(cx),
+        dismiss: cx => { this.edit.conflict = false; cx.notify(); }, bottom: 64 })))
       .when(Boolean(this.discarding), el => el.child(this.discardView(t)));
   }
 }

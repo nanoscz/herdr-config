@@ -335,6 +335,12 @@ export default class Tabs extends View {
       .child(globalThis.window.paint_path(rect, Background.linear_gradient(side === "left" ? 270 : 90, `${t.chrome}00`, t.chrome)).absolute().top(0).left(0).size_full());
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
+    // A dot on the icon: Changes has uncommitted changes (my-changes writes "changes.count"),
+    // Files has unsaved edits (my-files writes "files.dirty").
+    const dot = { changes: Number(shared("changes.count")) > 0, files: Boolean(shared("files.dirty")) };
+    const panelIcon = (id, icon) => div().relative().flex_none().child(svg(icon).size(14))
+      .when(Boolean(dot[id]), el => el.child(div().absolute().top(-2).right(-3).size(7).rounded_full()
+        .border_1().border_color(t.chrome).bg(t.accent)));
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
       // Shaped like a terminal tab: the open panel's tab joins the panel below (same color, rounded
@@ -344,7 +350,7 @@ export default class Tabs extends View {
         .text_size(12.5).text_color(on ? t.foreground : t.muted)
         .when(on, el => el.bg(t.background).font_medium()).when(!on, el => el.hover(s => s.bg(t.hover)))
         .on_mouse_down("left", stop)
-        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
+        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(panelIcon(id, icon)).when(panelLabels, el => el.child(label));
       return h_flex().relative().h(TAB_HEIGHT).items_start().flex_none()
         .when(on && !compact, el => el.px(9))
         .child(tab)
