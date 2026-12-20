@@ -2,7 +2,7 @@
   "background": "#23272e",
   "foreground": "#abb2bf",
   "selection": "#343b48",
-  "cursor": "#4e86b5",
+  "cursor": "#528bff",
   "ansi": [
     "#3f4451",
     "#e05561",
@@ -33,7 +33,7 @@
     "input": "#1d1f23",
     "muted": "#7a8291",
     "dim": "#5c6370",
-    "accent": "#61afef",
+    "accent": "#528bff",
     "accent_foreground": "#23272e",
     "solid": "#cdd3e0",
     "solid_foreground": "#23272e",

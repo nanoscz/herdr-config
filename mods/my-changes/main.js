@@ -1,5 +1,5 @@
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, v_virtual_list, ScrollHandle, VirtualListScrollHandle, v_resizable, resizable_panel } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, v_virtual_list, ScrollHandle, VirtualListScrollHandle } from "gpui-base";
 import { AutoBars, BAR } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import { iconButton } from "./ui.js";
@@ -8,6 +8,8 @@ import { iconButton } from "./ui.js";
 const ROW = 26;
 // Default height of the file list above the diff; the user drags the divider to change it.
 const LIST_HEIGHT = 240;
+// The divider's grab area, and the least room the list and the diff keep.
+const SPLIT = 5, LIST_MIN = ROW + 18, DIFF_MIN = 80;
 import { tr, lang } from "./i18n.js";
 import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, nextCommand, notify, shared, setShared } from "herdr";
 import { CodeEditor } from "./editor.js";
@@ -509,6 +511,39 @@ export default class Changes extends View {
     cx.notify();
   }
 
+  // The divider between the file list and the diff, drawn here so it takes the theme's accent on
+  // hover and while dragged, like the Spaces / Agents divider. The height is kept in changes.listHeight.
+  listHeight() {
+    const want = this.splitDrag?.h ?? shared("changes.listHeight") ?? LIST_HEIGHT;
+    const max = this.splitH ? this.splitH - SPLIT - DIFF_MIN : want;
+    return Math.round(Math.max(LIST_MIN, Math.min(max, want)));
+  }
+  splitMove(e, cx) {
+    const d = this.splitDrag;
+    if (!d) return;
+    if (e.pressed_button !== "left") return this.splitEnd(cx);
+    d.h = d.from + (e.position.y - d.start) / (settings().zoom || 1);
+    cx.notify();
+  }
+  splitEnd(cx) {
+    if (!this.splitDrag) return;
+    const h = this.listHeight();
+    this.splitDrag = null;
+    setShared("changes.listHeight", h);
+    cx.notify();
+  }
+  splitHandle(t) {
+    const lit = Boolean(this.splitDrag || this.splitHover);
+    return div().id("changes-split-handle").h(SPLIT).flex_none().flex().items_center().cursor_row_resize()
+      .on_hover((hovered, cx) => { if (this.splitHover !== hovered) { this.splitHover = hovered; cx.notify(); } })
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        this.splitDrag = { start: e.position.y, from: this.listHeight() };
+        cx.notify();
+      })
+      .child(div().w_full().h(1).bg(lit ? t.accent : t.border));
+  }
+
   // Width of the widest diff row: line number, gap, +/− mark, gap, text and a little air.
   diffWidth(size) { return this.gutter(size) + 22 + Math.ceil(this.longest * charWidth(size)) + 20; }
   diffMaxX(size) { return Math.max(0, this.diffWidth(size) - this.diffW); }
@@ -743,15 +778,17 @@ export default class Changes extends View {
         .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
       // overflow_y_scrollbar() wraps the list, so its flex sizing never reached the panel's layout.
       // List and diff are split by a draggable divider, like Spaces / Agents in the sidebar.
-      .child(div().flex_1().min_h(0).child(v_resizable("changes-split").size_full()
-        .on_resize((sizes) => setShared("changes.listHeight", Math.round(sizes[0])))
-        .child(resizable_panel().size(shared("changes.listHeight") ?? LIST_HEIGHT).size_range(ROW + 18)
-        .child(div().size_full().relative()
+      .child(v_flex().id("changes-split").flex_1().min_h(0)
+        .on_size_change((s, cx) => { const h = s.height / (settings().zoom || 1); if (h !== this.splitH) { this.splitH = h; cx.notify(); } })
+        .on_window_mouse_move((e, cx) => this.splitMove(e, cx))
+        .on_window_mouse_up("left", (_e, cx) => this.splitEnd(cx))
+        .child(div().flex_none().h(this.listHeight()).relative()
         .on_mouse_move((e, cx) => { if (this.listBars.mouseMove(e)) cx.notify(); })
         .on_mouse_up("left", (_e, cx) => { if (this.listBars.mouseUp()) cx.notify(); })
         .child(v_flex().id("changes-list").absolute().inset_0().overflow_y_scroll().track_scroll(this.listScroll).p(6).children(listRows.map(r => this.listRow(r, t))).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? tr("loadingChanges") : this.root ? tr("noChanges") : tr("noFolder"))))))
-        .children(this.listBar(t))))
-        .child(resizable_panel().size_range(80).child(v_flex().size_full().min_h(0).overflow_hidden()
+        .children(this.listBar(t)))
+        .child(this.splitHandle(t))
+        .child(v_flex().flex_1().min_h(0).overflow_hidden()
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(tr("changesLimited"))))
       .when(Boolean(this.open) && !this.on, el => el.child(h_flex().flex_none().h(30).px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(12)
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child((this.edit?.dirty ? "● " : "") + (this.open ?? "")))
@@ -781,7 +818,7 @@ export default class Changes extends View {
           .child(div().ml(-this.diffX).w(Math.max(this.diffW, this.diffWidth(size))).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
             (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).track_scroll(this.diffScroll).size_full())))
         .children(this.diffBarsView(t, size))
-        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))); })))))
+        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))); })))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
