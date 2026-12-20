@@ -6,6 +6,7 @@ import { v_flex, h_flex, Editor, EditorState, Scrollbar, ScrollHandle, InputStat
 import { AutoBars } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import { iconButton } from "./ui.js";
+import * as ops from "./fileops.js";
 
 // Tree row height: VS Code's explorer (22px) + 20%.
 const ROW = 26;
@@ -133,6 +134,8 @@ export default class Files extends View {
     cx.timer.every(50, cx => { if (!this.file && this.treeBars.tick(this.treeScroll.offset().y)) cx.notify(); });
     // File search (like VS Code's quick open, inside the panel).
     this.query = ""; this.hits = []; this.hit = 0; this.hitScroll = ScrollHandle.new();
+    // The tree's context menu (right click) and its keyboard shortcuts, like VS Code's explorer.
+    this.treeFocus = cx.focus_handle(); this.menu = null; this.clip = null; this.naming = null; this.deleting = null; this.sel = null;
     this.makeSearch("");
     cx.timer.every(500, cx => { if (this.searchLang !== lang() && !this.searching) { this.makeSearch(this.query); cx.notify(); } });
   }
@@ -673,13 +676,237 @@ export default class Files extends View {
     });
   }
 
+  // ---------- context menu: new file / folder, cut / copy / paste, copy path, rename, delete
+  // Paths here are relative to the project root ("" is the root itself).
+
+  folderOf(target) { return target.dir ? target.path : target.path.includes("/") ? target.path.slice(0, target.path.lastIndexOf("/")) : ""; }
+  join(folder, name) { return folder ? `${folder}/${name}` : name; }
+  canMutate() { return Boolean(this.root) && !this.file && !this.query.trim(); }
+
+  openMenu(target, at, cx) {
+    this.sel = target.path || null; this.menu = { target, x: at?.x ?? 40, y: at?.y ?? 60 };
+    this.treeFocus.focus(); cx.notify();
+  }
+  closeMenu(cx) { if (this.menu) { this.menu = null; cx.notify(); } }
+
+  menuItems(target) {
+    const root = !target.path, clip = Boolean(this.clip);
+    return [
+      { id: "new-file", label: tr("newFile"), run: cx => this.startNaming("file", target, cx) },
+      { id: "new-folder", label: tr("newFolder"), run: cx => this.startNaming("folder", target, cx) },
+      null,
+      { id: "cut", label: tr("cut"), keys: "⌘X", off: root, run: cx => this.setClip(target, true, cx) },
+      { id: "copy", label: tr("copy"), keys: "⌘C", off: root, run: cx => this.setClip(target, false, cx) },
+      { id: "paste", label: tr("paste"), keys: "⌘V", off: !clip, run: cx => this.pasteInto(target, cx) },
+      null,
+      { id: "copy-path", label: tr("copyPath"), keys: "⌥⌘C", run: cx => cx.write_to_clipboard(target.path ? under(this.root, target.path) : this.root) },
+      { id: "copy-rel", label: tr("copyRelativePath"), keys: "⌥⇧⌘C", run: cx => cx.write_to_clipboard(target.path || ".") },
+      ...(root ? [] : [null,
+        { id: "rename", label: tr("renameItem"), keys: "↩", run: cx => this.startNaming("rename", target, cx) },
+        { id: "delete", label: tr("deleteItem"), keys: "⌘⌫", run: cx => { this.deleting = target; cx.notify(); } }]),
+    ];
+  }
+
+  menuView(t) {
+    const items = this.menuItems(this.menu.target), W = 250;
+    const H = 10 + items.reduce((h, it) => h + (it ? 24 : 9), 0);
+    const x = Math.max(4, Math.min(this.menu.x, (this.panelW ?? 400) - W - 4)), y = Math.max(4, Math.min(this.menu.y, (this.panelH ?? 600) - H - 4));
+    const rows = items.map((it, k) => !it
+      ? div().h(9).flex_none().flex().items_center().px(6).child(div().w_full().h(1).bg(t.border))
+      : h_flex().id(`files-menu-${it.id}`).h(24).flex_none().px(10).gap(12).items_center().rounded(5)
+        .when(Boolean(it.off), el => el.text_color(t.dim))
+        .when(!it.off, el => el.cursor_pointer().hover(s => s.bg(t.accent).text_color("#ffffff"))
+          .on_click((_e, cx) => { this.menu = null; it.run(cx); cx.notify(); }))
+        .child(div().flex_1().min_w(0).truncate().child(it.label))
+        .when(Boolean(it.keys), el => el.child(div().flex_none().opacity(0.55).text_size(12).child(it.keys))));
+    return div().id("files-menu-backdrop").absolute().inset_0()
+      .on_mouse_down("left", (_e, cx) => this.closeMenu(cx))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.closeMenu(cx); })
+      .child(v_flex().id("files-menu").absolute().left(x).top(y).w(W).p(5)
+        .rounded(8).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg().text_size(13)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+        .children(rows));
+  }
+
+  setClip(target, move, cx) {
+    if (!target.path) return;
+    this.clip = { path: target.path, move }; cx.notify();
+  }
+
+  pasteInto(target, cx) {
+    const clip = this.clip, folder = this.folderOf(target), root = this.root, on = this.on;
+    if (!clip || !root) return;
+    const from = clip.path.includes("/") ? clip.path.slice(0, clip.path.lastIndexOf("/")) : "";
+    this.fileOp(cx, async () => {
+      const dest = await ops.paste(under(root, clip.path), folder ? under(root, folder) : root, clip.move, on);
+      if (clip.move) this.clip = null;
+      const rel = dest.startsWith(root + "/") ? dest.slice(root.length + 1) : null;
+      if (rel) this.sel = rel;
+      return clip.move ? [from, folder] : [folder];
+    }, folder);
+  }
+
+  // VS Code's inline name box: a new entry at the top of the folder, or the entry's own row on rename.
+  startNaming(mode, target, cx) {
+    const parent = mode === "rename" ? this.folderOf({ path: target.path, dir: false }) : this.folderOf(target);
+    if (parent && !this.folders.has(parent)) this.toggle(parent, cx);
+    this.naming?.input.release();
+    const value = mode === "rename" ? target.path.split("/").pop() : "";
+    const input = InputState.new({ value });
+    this.naming = { mode, parent, path: mode === "rename" ? target.path : null, dir: mode === "folder" || (mode === "rename" && target.dir), input };
+    input.on("submit", (_e, cx) => this.finishNaming(cx));
+    input.on("blur", (_e, cx) => { if (this.naming?.input === input) this.finishNaming(cx); });
+    cx.spawn(async cx => {
+      await cx.sleep(30);
+      if (this.naming?.input !== input) return;
+      input.focus();
+      // Rename selects the name without its extension, like VS Code.
+      const dot = value.lastIndexOf(".");
+      if (value && mode === "rename") input.set_selected_range?.({ start: 0, end: dot > 0 && !this.naming.dir ? dot : value.length });
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  cancelNaming(cx) {
+    const n = this.naming;
+    if (!n) return;
+    this.naming = null; n.input.release(); this.treeFocus.focus(); cx.notify();
+  }
+
+  finishNaming(cx) {
+    const n = this.naming;
+    if (!n) return;
+    const name = n.input.value().trim().replace(/^\/+|\/+$/g, "");
+    this.cancelNaming(cx);
+    if (!name || (n.mode === "rename" && name === n.path.split("/").pop())) return;
+    if (name.split("/").some(p => p === "." || p === "..")) { notify({ title: tr("fileOpFailed"), body: tr("invalidName") }); return; }
+    const root = this.root, on = this.on, rel = this.join(n.parent, name), abs = under(root, rel);
+    this.fileOp(cx, async () => {
+      if (n.mode === "file") await ops.createFile(abs, on);
+      else if (n.mode === "folder") { await ops.createFolder(abs, on); this.folders.add(rel); }
+      else {
+        await ops.rename(under(root, n.path), abs, on);
+        for (const f of [...this.folders]) if (f === n.path || f.startsWith(n.path + "/")) { this.folders.delete(f); this.entries.delete(f); }
+        if (this.clip?.path === n.path) this.clip = null;
+      }
+      this.sel = rel;
+      return [n.parent];
+    }, n.parent, n.mode === "file" ? rel : null, n.mode !== "rename");
+  }
+
+  confirmDelete(cx) {
+    const target = this.deleting, root = this.root, on = this.on;
+    this.deleting = null;
+    if (!target?.path || !root) return;
+    const parent = this.folderOf({ path: target.path, dir: false });
+    this.fileOp(cx, async () => {
+      await ops.remove(under(root, target.path), on);
+      for (const f of [...this.folders]) if (f === target.path || f.startsWith(target.path + "/")) { this.folders.delete(f); this.entries.delete(f); }
+      if (this.clip?.path === target.path) this.clip = null;
+      this.sel = null;
+      return [parent];
+    }, parent);
+  }
+
+  deleteView(t) {
+    const target = this.deleting, name = target.path.split("/").pop(), trash = ops.toTrash(this.on);
+    const button = (id, label, primary, run) => div().id(id).h(28).px(14).flex().items_center().rounded(6).cursor_pointer().text_size(12.5)
+      .when(primary, el => el.bg(t.accent).text_color("#ffffff")).when(!primary, el => el.bg(t.raised).hover(s => s.bg(t.hover)))
+      .on_click((_e, cx) => run(cx)).child(label);
+    return div().id("files-delete-backdrop").absolute().inset_0().flex().items_center().justify_center().bg("#00000055")
+      .on_mouse_down("left", (_e, cx) => { this.deleting = null; cx.notify(); })
+      .child(v_flex().id("files-delete").w(320).p(16).gap(10).rounded(10).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(div().font_semibold().child(tr(target.dir ? "deleteFolderConfirm" : "deleteFileConfirm", { name })))
+        .child(div().text_size(12).text_color(t.muted).child(tr(trash ? "deleteToTrash" : "deleteForever")))
+        .child(h_flex().gap(8).justify_end().pt(4)
+          .child(button("files-delete-cancel", tr("cancel"), false, cx => { this.deleting = null; this.treeFocus.focus(); cx.notify(); }))
+          .child(button("files-delete-ok", tr(trash ? "moveToTrash" : "deleteItem"), true, cx => this.confirmDelete(cx)))));
+  }
+
+  // Runs a file operation, then reloads the folders it touched (and opens `open`, a new file).
+  fileOp(cx, work, show, open, reveal = true) {
+    const context = this.context;
+    cx.spawn(async cx => {
+      try {
+        const touched = await work();
+        for (const folder of new Set(touched)) {
+          if (!this.current(context)) return;
+          if (folder && !this.folders.has(folder)) continue;
+          await this.loadFolder(folder, context).catch(() => null);
+        }
+        if (open && this.current(context)) this.go(open, cx);
+        else if (reveal && this.sel) this.revealRow(this.rowOf(this.sel));
+      } catch (e) {
+        notify({ title: tr("fileOpFailed"), body: String(e?.message ?? e) });
+      } finally {
+        if (this.current(context)) context.dirtyAt = Date.now() + 1;
+        this.treeFocus.focus(); cx.notify();
+      }
+    });
+  }
+
+  // Scrolls only when the row is off screen, and only as far as needed: a row already in view stays put.
+  revealRow(row) {
+    if (row < 0) return;
+    const h = this.treeScroll.viewport_size().height, off = this.treeScroll.offset().y;
+    const y = 6 + row * ROW; // the tree's top padding, then the rows
+    if (y < off || y + ROW > off + h) this.treeScroll.scroll_to_item(row);
+  }
+
+  // Shortcuts while the tree has the keyboard (after a click on it), as in VS Code's explorer.
+  treeKey(e, cx) {
+    if (this.deleting) {
+      if (e.key === "escape") { this.deleting = null; cx.notify(); return true; }
+      if (e.key === "enter") { this.confirmDelete(cx); return true; }
+      return false;
+    }
+    if (this.menu && e.key === "escape") { this.closeMenu(cx); return true; }
+    if (!this.treeFocus.is_focused() || !this.canMutate()) return false;
+    const m = e.modifiers, cmd = m.platform && !m.control, k = e.key.toLowerCase();
+    const target = this.sel ? { path: this.sel, dir: this.isDir(this.sel) } : { path: "", dir: true };
+    if (cmd && m.alt && k === "c") { cx.write_to_clipboard(m.shift ? (target.path || ".") : target.path ? under(this.root, target.path) : this.root); return true; }
+    if (cmd && !m.alt && !m.shift) {
+      if (k === "x") { this.setClip(target, true, cx); return true; }
+      if (k === "c") { this.setClip(target, false, cx); return true; }
+      if (k === "v") { this.pasteInto(target, cx); return true; }
+      if (k === "backspace" && target.path) { this.deleting = target; cx.notify(); return true; }
+    }
+    if (!cmd && !m.alt && k === "enter" && target.path) { this.startNaming("rename", target, cx); return true; }
+    return false;
+  }
+
+  isDir(path) {
+    const cut = path.lastIndexOf("/"), parent = cut > 0 ? path.slice(0, cut) : "", name = path.slice(cut + 1);
+    return Boolean(this.entries.get(parent)?.find(e => e.name === name)?.dir);
+  }
+
+  // The inline name box, drawn as a tree row.
+  namingRow(t, depth, dir, key) {
+    return h_flex().id(`file-naming-${key}`).h(ROW).flex_none().pl(8 + depth * 16).pr(8).gap(6).items_center()
+      .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.cancelNaming(cx); } })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(dir ? svg("mods/my-files/chevron-right.svg").size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
+      .child(image(dir ? folderIcon("", false) : fileIcon(this.naming.input.value() || "file")).size(16).flex_none())
+      .child(div().flex_1().min_w(0).h(22).px(4).flex().items_center().rounded(3).border_1().border_color(t.accent).bg(t.background)
+        .child(Input.new(this.naming.input).text_size(13).text_color(t.foreground)));
+  }
+
   rows(prefix, depth, out, t) {
     if (out.length >= TOTAL || depth > 40) return out;
+    const n = this.naming;
+    if (n && n.mode !== "rename" && n.parent === prefix) out.push(this.namingRow(t, depth, n.dir, "new"));
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
+      if (n?.mode === "rename" && n.path === path) { out.push(this.namingRow(t, depth, entry.dir, "rename")); if (entry.dir && open) this.rows(path, depth + 1, out, t); continue; }
+      const cut = this.clip?.move && this.clip.path === path;
       out.push(h_flex().id(`file-${path}`).h(ROW).flex_none().pl(8 + depth * 16).pr(8).gap(6).items_center().rounded(4).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.go(path, cx))
+        .when(this.sel === path, el => el.bg(t.selected)).when(cut, el => el.opacity(0.5))
+        .on_mouse_down("right", (_e, _cx) => { this.rightTarget = { path, dir: entry.dir }; })
+        .on_click((_e, cx) => { this.sel = path; this.treeFocus.focus(); entry.dir ? this.toggle(path, cx) : this.go(path, cx); })
         .child(entry.dir ? svg(`mods/my-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(image(entry.dir ? folderIcon(entry.name, open) : fileIcon(entry.name)).size(16).flex_none())
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -780,6 +1007,16 @@ export default class Files extends View {
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
     return v_flex().id("files").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .track_focus(this.treeFocus)
+      .on_size_change((s, cx) => { const z = settings().zoom || 1; this.panelW = s.width / z; this.panelH = s.height / z; })
+      .on_key_down((e, cx) => { if (this.treeKey(e, cx)) cx.stop_propagation(); })
+      // Right click on the tree: its menu, for the row under the mouse or the project root.
+      .on_mouse_down("right", (e, cx) => {
+        const target = this.rightTarget; this.rightTarget = null;
+        if (!this.canMutate() || this.naming) return;
+        cx.stop_propagation();
+        this.openMenu(target ?? { path: "", dir: true }, e.local_position, cx);
+      })
       .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.goBack(cx); })
       .on_mouse_down("forward", (_e, cx) => { cx.stop_propagation(); this.goForward(cx); })
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
@@ -811,6 +1048,8 @@ export default class Files extends View {
         : this.code
         ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0).when(Boolean(this.baseColor()), el => el.text_color(this.baseColor()))
         : div().p(12).text_color(t.dim).child(this.fileError || tr("loadingFile"))))
-      .when(Boolean(this.file && this.crumbMenu), el => el.child(this.crumbMenuView(t, bare ? 32 : 40)));
+      .when(Boolean(this.file && this.crumbMenu), el => el.child(this.crumbMenuView(t, bare ? 32 : 40)))
+      .when(Boolean(this.menu) && this.canMutate(), el => el.child(this.menuView(t)))
+      .when(Boolean(this.deleting), el => el.child(this.deleteView(t)));
   }
 }

@@ -24,6 +24,9 @@ staging, all available in English or Spanish.
 - Search by file name in the header (*Quick Open* style), with results as a list or a tree.
 - Browser-like history: ← / →, mouse back/forward buttons, and a 🏠 button to return to the project root.
 - Breadcrumbs for the open file, *Collapse* / *Expand folders* buttons, and a **VS Code ↗** button.
+- Right-click menu on the tree: New File / New Folder, Cut / Copy / Paste, Copy Path / Copy Relative Path,
+  Rename and Delete (to the Trash on this Mac). After a click on the tree, the shortcuts work too
+  (⌘X ⌘C ⌘V, ⌥⌘C, ⌥⇧⌘C, ↩ to rename, ⌘⌫ to delete).
 
 ### Changes panel (`mods/my-changes`)
 
@@ -31,6 +34,8 @@ staging, all available in English or Spanish.
   the git index like VS Code; **⌘S** saves.
 - *Staged Changes* and *Changes* groups, with **+ / −** buttons per file and per group.
 - Per hunk: **↺ Revert** and **+ Stage** (stages only that hunk).
+- **↺ Discard All Changes** on the *Changes* group (asks first): tracked files go back to their staged or
+  committed version, untracked files go to the Trash. Staged changes and conflicted files are left alone.
 - List or tree view (with compacted folders); ← / → move between files.
 
 ### Everything else
@@ -43,6 +48,10 @@ staging, all available in English or Spanish.
 | **One Dark Pro** theme (background `#23272e`) | `themes/one-dark-pro.json` |
 | Key bindings, including ⌘S in Files and Changes | `keys.json` |
 | App settings (font size 13, layout language…) | `settings.json` |
+
+**Highlight color:** `colors.accent` in `themes/one-dark-pro.json` (`#528bff`) colors the dividers on hover/drag
+(sidebar and Changes) and the focused pane's border. The terminal cursor can't reference it, so `cursor`
+in the same file holds the same hex: change both together.
 
 ## Install / restore
 

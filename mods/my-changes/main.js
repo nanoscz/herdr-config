@@ -675,6 +675,62 @@ export default class Changes extends View {
   stageAll(cx) { this.gitRun(["add", "-A"], cx); }
   unstageAll(cx) { this.gitRun(this.hasHead ? ["reset", "-q"] : ["rm", "-r", "--cached", "-q", "."], cx); }
 
+  // VS Code's "Discard All Changes" on the Changes group: tracked files go back to their staged (or
+  // committed) version, untracked ones are deleted (to the Trash on this Mac). Staged changes stay.
+  // Conflicted files are left alone. Asks first (discarding).
+  discardPlan() {
+    const files = this.files.filter(f => f.unstaged && f.unstaged.status !== "!");
+    return { tracked: files.filter(f => !f.fresh).map(f => f.path), untracked: files.filter(f => f.fresh).map(f => f.path) };
+  }
+
+  discardAll(cx) {
+    const root = this.root, on = this.on, { tracked, untracked } = this.discardPlan();
+    this.discarding = null;
+    if (!root || (!tracked.length && !untracked.length)) return;
+    if (this.edit) { this.edit.ed.release(); this.edit = null; } // its text is being thrown away
+    this.discardBusy = true; cx.notify();
+    cx.spawn(async cx => {
+      const chunks = list => { const out = []; for (let i = 0; i < list.length; i += 200) out.push(list.slice(i, i + 200)); return out; };
+      const trash = !on && window()?.platform === "macos";
+      try {
+        for (const paths of chunks(tracked)) {
+          const r = await exec("git", ["restore", "--worktree", "--", ...paths], { cwd: root, on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        }
+        for (const paths of chunks(untracked)) {
+          const r = trash
+            ? await exec("sh", ["-c", 'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$@"; else rm -f -- "$@"; fi', "discard", ...paths], { cwd: root, on })
+            : await exec("rm", ["-f", "--", ...paths], { cwd: root, on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        }
+      } catch (e) {
+        notify({ title: tr("discardFailed"), body: String(e?.message ?? e) });
+      } finally {
+        this.discardBusy = false; this.refresh(cx, true); this.handle.focus(); cx.notify();
+      }
+    });
+  }
+
+  discardView(t) {
+    const { tracked, untracked } = this.discardPlan(), trash = !this.on && window()?.platform === "macos";
+    const button = (id, label, primary, run) => div().id(id).h(28).px(14).flex().items_center().rounded(6).cursor_pointer().text_size(12.5)
+      .when(primary, el => el.bg(t.accent).text_color("#ffffff")).when(!primary, el => el.bg(t.raised).hover(s => s.bg(t.hover)))
+      .on_click((_e, cx) => run(cx)).child(label);
+    const lines = [];
+    if (tracked.length) lines.push(tr("discardTracked", { n: tracked.length }));
+    if (untracked.length) lines.push(tr(trash ? "discardUntrackedTrash" : "discardUntrackedForever", { n: untracked.length }));
+    lines.push(tr("discardKeepsStaged"));
+    return div().id("changes-discard-backdrop").absolute().inset_0().flex().items_center().justify_center().bg("#00000055")
+      .on_mouse_down("left", (_e, cx) => { this.discarding = null; cx.notify(); })
+      .child(v_flex().id("changes-discard").w(340).p(16).gap(8).rounded(10).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(div().font_semibold().child(tr("discardAllConfirm")))
+        .children(lines.map(line => div().text_size(12).text_color(t.muted).child(line)))
+        .child(h_flex().gap(8).justify_end().pt(6)
+          .child(button("changes-discard-cancel", tr("cancel"), false, cx => { this.discarding = null; cx.notify(); }))
+          .child(button("changes-discard-ok", tr("discardAll"), true, cx => this.discardAll(cx)))));
+  }
+
   // A small square button inside a row; it does not open or fold the row.
   rowAction(id, icon, tip, t, run) { return iconButton(id, icon === "+" ? "mods/workspace-chrome/plus.svg" : "mods/workspace-chrome/minus.svg", tip, t, run); }
 
@@ -687,7 +743,9 @@ export default class Changes extends View {
         .child(svg(`mods/my-files/chevron-${r.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(g.label))
         .child(staged ? this.rowAction(`unstage-all`, "−", tr("unstageAll"), t, cx => this.unstageAll(cx))
-          : this.rowAction(`stage-all`, "+", tr("stageAll"), t, cx => this.stageAll(cx)))
+          : h_flex().gap(2)
+            .child(iconButton("discard-all", "undo", tr("discardAll"), t, cx => { this.discarding = true; this.handle.focus(); cx.notify(); }, !this.discardBusy))
+            .child(this.rowAction(`stage-all`, "+", tr("stageAll"), t, cx => this.stageAll(cx))))
         .child(div().px(6).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(g.files.length)));
     }
     const pad = 8 + r.depth * 16;
@@ -752,13 +810,15 @@ export default class Changes extends View {
     if (this.edit && this.edit.path !== this.open && !this.edit.dirty) { this.edit.ed.release(); this.edit = null; }
     const bare = props()?.bare === true;
     const listRows = this.tree().rows; this.listCount = listRows.length;
-    return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+    return v_flex().id("changes").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       // Mouse buttons are swapped on purpose: back opens the next file, forward the previous one.
       .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.goForward(cx); })
       .on_mouse_down("forward", (_e, cx) => { cx.stop_propagation(); this.goBack(cx); })
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
+        if (this.discarding && e.key === "escape") { this.discarding = null; cx.stop_propagation(); cx.notify(); return; }
+        if (this.discarding && e.key === "enter") { this.discardAll(cx); cx.stop_propagation(); return; }
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
@@ -822,6 +882,7 @@ export default class Changes extends View {
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? tr("committing") : tr("commit"))));
+        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? tr("committing") : tr("commit"))))
+      .when(Boolean(this.discarding), el => el.child(this.discardView(t)));
   }
 }
