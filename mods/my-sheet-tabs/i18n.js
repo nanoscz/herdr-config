@@ -126,6 +126,11 @@ const TEXTS = {
     machineNeedsLogin: "{machine} needs a login: run {cmd}. Click for Copy.",
     // Files: the tree's context menu
     unsaved: "Unsaved changes",
+    gitAdded: "Untracked or added",
+    gitModified: "Modified",
+    gitDeleted: "Deleted",
+    gitConflict: "Conflict",
+    gitFolderChanges: "Contains changes",
     conflictTitle: "\u201c{name}\u201d changed on disk",
     conflictBody: "Another program saved this file after you opened it. Keep your version and overwrite the one on disk, or discard your edits and load the version on disk.",
     conflictOverwrite: "Overwrite with mine",
@@ -173,6 +178,11 @@ const TEXTS = {
     discardFailed: "No se pudieron descartar los cambios",
     // Files: menú contextual del árbol
     unsaved: "Cambios sin guardar",
+    gitAdded: "Sin seguimiento o añadido",
+    gitModified: "Modificado",
+    gitDeleted: "Eliminado",
+    gitConflict: "Conflicto",
+    gitFolderChanges: "Contiene cambios",
     conflictTitle: "\u201c{name}\u201d cambió en el disco",
     conflictBody: "Otro programa guardó este archivo después de que lo abriste. Mantén tu versión y sobrescribe la del disco, o descarta tus cambios y carga la versión del disco.",
     conflictOverwrite: "Sobrescribir con la mía",

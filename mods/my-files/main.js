@@ -87,6 +87,19 @@ function syntaxColors(t) {
     operator: t.ansi6, punctuation: t.foreground, tag: t.ansi1, attribute: t.ansi3,
     heading: t.ansi1, strong: t.ansi3, emphasis: t.ansi5, code: t.ansi2, quote: t.dim, list: t.ansi1, link: t.ansi4 };
 }
+// Git decoration colors for the tree's names (like VS Code's explorer): One Dark Pro's exact values
+// (docs/one-dark-colors.md), else the theme's. Letters as in Changes: A new/untracked, M, D, U conflict.
+function gitColors(t) {
+  if (String(t.background).toLowerCase() === "#23272e") return { A: "#83f57d", M: "#e0b873", D: "#ff616e", U: "#ff616e", ignored: "#555b66" };
+  return { A: t.ansi2, M: t.working ?? t.ansi3, D: t.ansi1, U: t.blocked ?? t.ansi1, ignored: t.dim };
+}
+const GIT_TIP = { A: "gitAdded", M: "gitModified", D: "gitDeleted", U: "gitConflict" };
+// A folder takes its most urgent file's state.
+const STRENGTH = { A: 1, M: 2, D: 3, U: 4 };
+function gitMark(xy) {
+  if (xy.includes("U") || xy === "AA" || xy === "DD") return "U";
+  return xy === "??" || xy.includes("A") ? "A" : xy.includes("D") ? "D" : "M";
+}
 const themeKey = () => { const t = theme(); return [t.background, t.foreground, t.ansi1, t.ansi4, t.ansi5].join(); };
 // The project's files: git's list (tracked + untracked, not ignored), or every file but .git / node_modules.
 async function listFiles(root, on) {
@@ -125,7 +138,7 @@ async function directory(path, on) {
 export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map();
-    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
+    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.ignored = new Set();
     this.refresh(cx);
     cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c === "save") await this.save(cx); if (c === "search") this.focusSearch(cx); cx.notify(); } });
     cx.timer.every(500, cx => this.refreshIfDue(cx));
@@ -383,11 +396,14 @@ export default class Files extends View {
         .tooltip(path)
         .child(image(fileIcon(name)).size(16).flex_none())
         .child(h_flex().flex_1().min_w(0).gap(6).items_center()
-          .child(div().flex_none().max_w(260).truncate().child(name))
+          .child(div().flex_none().max_w(260).truncate().when(Boolean(this.gitColor(path, t)), el => el.text_color(this.gitColor(path, t))).child(name))
           .when(Boolean(dir), el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dir)))));
     }
     return this.hitsView(order, rows, t);
   }
+
+  // A search result's git color (results come from git's list, so never ignored).
+  gitColor(path, t) { const mark = this.marks[under(this.root, path)]; return mark ? gitColors(t)[mark] : null; }
 
   hitsView(order, rows, t) {
     this.filtered = order;
@@ -429,7 +445,7 @@ export default class Files extends View {
           .on_click((_e, cx) => this.openHit(k, cx))
           .child(div().w(12).flex_none())
           .child(image(fileIcon(f.name)).size(16).flex_none())
-          .child(div().flex_1().min_w(0).truncate().child(f.name)));
+          .child(div().flex_1().min_w(0).truncate().when(Boolean(this.gitColor(f.path, t)), el => el.text_color(this.gitColor(f.path, t))).child(f.name)));
       }
     };
     walk(root, "", 0);
@@ -521,7 +537,7 @@ export default class Files extends View {
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.show(null); this.back = []; this.fwd = []; this.error = null; this.limited = false;
+      this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.ignored = new Set(); this.show(null); this.back = []; this.fwd = []; this.error = null; this.limited = false;
       this.loading = false;
       if (saved?.file) this.show(saved.file, cx);
     }
@@ -555,7 +571,8 @@ export default class Files extends View {
         }
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         if (!this.current(context)) return;
-        const marks = {};
+        const marks = {}, dirMarks = {};
+        let ignored = new Set();
         let covered = dirtyAtListing;
         if (top?.code === 0) {
           const root = top.stdout.trim();
@@ -568,15 +585,30 @@ export default class Files extends View {
           covered = Math.min(dirtyAtListing, started);
           if (request.urgent && request.after > started) context.catchUp = true;
           if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
-            const xy = entry.slice(0, 2);
-            marks[under(root, entry.slice(3))] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+            const mark = gitMark(entry.slice(0, 2)), rel = entry.slice(3);
+            marks[under(root, rel)] = mark;
+            // Its folders, up to the repo's root: stop where one already holds this state or a stronger one.
+            for (let cut = rel.lastIndexOf("/"); cut > 0; cut = rel.lastIndexOf("/", cut - 1)) {
+              const folder = under(root, rel.slice(0, cut)), was = dirMarks[folder];
+              if (was && STRENGTH[was] >= STRENGTH[mark]) break;
+              dirMarks[folder] = mark;
+            }
           }
+          // Ignored files and folders (a wholly ignored folder is one entry, so node_modules is not walked),
+          // read again only after a new status scan.
+          if (context.ignoredScan !== started) {
+            const r = await exec("git", ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { cwd: root, on, timeout: 15000 }).catch(() => null);
+            if (!this.current(context)) return;
+            context.ignored = new Set(r?.code === 0 ? r.stdout.split("\0").filter(Boolean).slice(0, 20000).map(p => under(root, p.replace(/\/$/, ""))) : []);
+            context.ignoredScan = started;
+          }
+          ignored = context.ignored;
         } else {
           context.watchAt = Date.now();
         }
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
-        this.marks = marks; this.error = null;
+        this.marks = marks; this.dirMarks = dirMarks; this.ignored = ignored; this.error = null;
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
         if (this.context === context) this.loading = false;
@@ -939,14 +971,18 @@ export default class Files extends View {
         .child(Input.new(this.naming.input).text_size(13).text_color(t.foreground)));
   }
 
-  rows(prefix, depth, out, t) {
+  // `hidden`: inside a git-ignored folder (its names are dimmed too).
+  rows(prefix, depth, out, t, hidden = false) {
     if (out.length >= TOTAL || depth > 40) return out;
-    const n = this.naming;
+    const n = this.naming, git = gitColors(t);
     if (n && n.mode !== "rename" && n.parent === prefix) out.push(this.namingRow(t, depth, n.dir, "new"));
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
-      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
-      if (n?.mode === "rename" && n.path === path) { out.push(this.namingRow(t, depth, entry.dir, "rename")); if (entry.dir && open) this.rows(path, depth + 1, out, t); continue; }
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), abs = under(this.root, path);
+      const mark = entry.dir ? this.dirMarks[abs] : this.marks[abs], ignored = hidden || this.ignored.has(abs);
+      // Like VS Code: the name takes the git state's color; ignored entries are dimmed.
+      const color = mark ? git[mark] : ignored ? git.ignored : null;
+      if (n?.mode === "rename" && n.path === path) { out.push(this.namingRow(t, depth, entry.dir, "rename")); if (entry.dir && open) this.rows(path, depth + 1, out, t, ignored); continue; }
       const cut = this.clip?.move && this.clip.path === path;
       out.push(h_flex().id(`file-${path}`).h(ROW).flex_none().pl(8 + depth * 16).pr(8).gap(6).items_center().rounded(4).cursor_pointer().hover(s => s.bg(t.hover))
         .when(this.sel === path, el => el.bg(t.selected)).when(cut, el => el.opacity(0.5))
@@ -954,9 +990,13 @@ export default class Files extends View {
         .on_click((_e, cx) => { this.sel = path; this.treeFocus.focus(); entry.dir ? this.toggle(path, cx) : this.go(path, cx); })
         .child(entry.dir ? svg(`mods/my-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(image(entry.dir ? folderIcon(entry.name, open) : fileIcon(entry.name)).size(16).flex_none())
-        .child(div().flex_1().min_w(0).truncate().child(entry.name))
-        .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
-      if (entry.dir && open) this.rows(path, depth + 1, out, t);
+        .child(div().flex_1().min_w(0).truncate().when(Boolean(color), el => el.text_color(color)).child(entry.name))
+        // A file shows its letter; a folder holding changes, a dot.
+        .when(Boolean(mark) && !entry.dir, el => el.child(div().id(`file-git-${path}`).flex_none().w(14).text_size(11).text_color(color)
+          .tooltip(tr(GIT_TIP[mark])).child(mark)))
+        .when(Boolean(mark) && entry.dir, el => el.child(div().id(`file-git-${path}`).flex_none().w(14).h_full().flex().items_center().justify_center()
+          .tooltip(tr("gitFolderChanges")).child(div().size(6).rounded_full().bg(color)))));
+      if (entry.dir && open) this.rows(path, depth + 1, out, t, ignored);
     }
     return out;
   }
