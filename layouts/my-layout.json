@@ -401,7 +401,7 @@
                     "px": 368
                   },
                   "min": 280,
-                  "max": 900,
+                  "max": 1536,
                   "hidden": true,
                   "padding": [
                     1,
