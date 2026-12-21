@@ -12,7 +12,7 @@ import { MergeEditor, inlineConflicts, hasConflictMarkers, resolveButton } from 
 // Tree row height: VS Code's explorer (22px) + 20%.
 const ROW = 26;
 import { tr, lang } from "./i18n.js";
-import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, nextCommand, notify, run, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, nextCommand, notify, run, shared, setShared, appHome } from "herdr";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -1097,15 +1097,47 @@ export default class Files extends View {
     this.updateDirty(); cx.notify();
   }
 
-  // Markdown files (README.md…) can be read rendered, like VS Code's preview.
-  canPreview() { return Boolean(this.file && this.code && !this.merge && /\.(md|markdown|mdx)$/i.test(this.file)); }
+  // Markdown files (README.md…) can be read rendered, like VS Code's preview; SVGs shown as an image.
+  canPreview() { return Boolean(this.file && this.code && !this.merge && /\.(md|markdown|mdx|svg)$/i.test(this.file)); }
+  isSvg() { return /\.svg$/i.test(this.file ?? ""); }
+  previewText() { return this.ed && this.mode === "view" ? this.ed.value() : this.code?.value() ?? ""; }
 
   // The preview shows the text being edited, unsaved changes included.
   markdownPreview(t) {
-    const text = this.ed && this.mode === "view" ? this.ed.value() : this.code?.value() ?? "";
+    if (this.isSvg()) return this.svgPreview(t);
+    const text = this.previewText();
     return div().id("files-preview-area").flex_1().min_h(0).relative().overflow_hidden().bg(t.background)
       .child(div().absolute().inset_0().px(24).py(16).text_size(14).text_color(t.foreground)
         .child(TextView.markdown(`files-md-${this.file}`, text).selectable(true).scrollable(true).size_full()));
+  }
+
+  // Herdr only draws images from its own folder: the SVG (as edited) is copied to
+  // mods/my-files/.preview/<hash>.svg and shown from there; the previous copy is removed.
+  // The text can't change while the preview is up (it takes the editor's place).
+  prepareSvg(cx) {
+    const text = this.previewText();
+    let h = 5381;
+    for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+    const name = `${(h >>> 0).toString(36)}.svg`, old = this.svgName, dir = `${appHome()}/mods/my-files/.preview`;
+    if (name === old && this.svgReady === name) return;
+    this.svgName = name; this.svgReady = null;
+    cx.spawn(async cx => {
+      try {
+        await exec("mkdir", ["-p", dir]);
+        await writeTextFile(`${dir}/${name}`, text, null).catch(() => null); // already there: same text
+        if (old && old !== name) exec("rm", ["-f", `${dir}/${old}`]).catch(() => null);
+        if (this.svgName === name) this.svgReady = name;
+      } catch { if (this.svgName === name) this.svgReady = false; }
+      cx.notify();
+    });
+  }
+
+  svgPreview(t) {
+    const name = this.svgName, ready = name && this.svgReady === name;
+    return div().id("files-preview-area").flex_1().min_h(0).relative().overflow_hidden().bg(t.background)
+      .child(div().absolute().inset_0().p(24).flex().items_center().justify_center()
+        .child(ready ? image(`mods/my-files/.preview/${name}`).size_full()
+          : div().text_color(t.dim).child(this.svgReady === false ? tr("cannotPreviewFile") : tr("loadingFile"))));
   }
 
   viewer(t, font) {
@@ -1164,7 +1196,7 @@ export default class Files extends View {
         .when(Boolean(this.file), el => el.child(this.breadcrumb(t)))
         // Markdown: VS Code's "Open Preview" / back to the source.
         .when(this.canPreview(), el => el.child(iconButton("files-preview", this.preview ? "code" : "preview",
-          this.preview ? tr("showSource") : tr("openPreview"), t, cx => { this.preview = !this.preview; cx.notify(); })))
+          this.preview ? tr("showSource") : tr("openPreview"), t, cx => { this.preview = !this.preview; if (this.preview && this.isSvg()) this.prepareSvg(cx); cx.notify(); })))
         .when(Boolean(this.code) && this.dirty, el => el.child(div().id("files-save").flex_none().px(8).py(2).rounded(6).cursor_pointer().bg(t.hover).text_size(12)
           .on_click((_e, cx) => { this.save(cx); }).child(this.saving ? tr("saving") : tr("save"))))
         .when(Boolean(this.file) && !this.on, el => el.child(div().id("files-vscode").flex_none().px(8).py(2).rounded(6).cursor_pointer().hover(s => s.bg(t.hover)).text_size(12).text_color(t.muted)

@@ -17,6 +17,21 @@ import { MergeEditor, inlineConflicts, resolveButton, hasConflictMarkers } from 
 import { diffLines } from "./diff.js";
 import { highlightFile, supported, ONE_DARK, langOf } from "./highlight.js";
 
+// An error's lines split into text and the commands it suggests: an indented line
+// ("    git commit --allow-empty") or a quoted command ('git cherry-pick --skip', `npm i`).
+const CMD = /(['"`])((?:git|npm|npx|yarn|pnpm|bun|gh|glab)\s[^'"`]+)\1/g;
+const noteParts = note => String(note).replace(/\r\n?/g, "\n").split("\n").map(line => {
+  const ind = /^(\s{2,})(\S.*?)\s*$/.exec(line);
+  if (ind) return [{ cmd: ind[2] }];
+  const parts = []; let at = 0;
+  for (const m of line.matchAll(CMD)) {
+    if (m.index > at) parts.push({ text: line.slice(at, m.index) });
+    parts.push({ cmd: m[2].trim() }); at = m.index + m[0].length;
+  }
+  if (at < line.length) parts.push({ text: line.slice(at) });
+  return parts;
+});
+
 // Code colors for diffs: One Dark Pro exactly, else derived from the theme.
 function codeColors(t) {
   if (String(t.background).toLowerCase() === "#23272e") return ONE_DARK;
@@ -625,6 +640,29 @@ export default class Changes extends View {
     });
   }
 
+  noteView(t) {
+    const mono = settings().font_family ?? "JetBrains Mono";
+    let k = 0;
+    const chip = cmd => {
+      const id = `changes-note-cmd-${k++}`, done = this.copiedCmd === cmd;
+      return h_flex().id(id).flex_none().max_w_full().gap(6).px(6).py(1).items_center().rounded(4)
+        .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground).font_family(mono)
+        .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(tr(done ? "copied" : "copyCommand"))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.copyCommand(cmd, cx); })
+        .child(div().min_w(0).truncate().child(cmd))
+        .child(svg(done ? "mods/workspace-chrome/check.svg" : "mods/my-files/copy.svg").size(11).flex_none().text_color(done ? t.ansi2 : t.dim));
+    };
+    return v_flex().px(10).pb(8).gap(3).text_size(11).text_color(t.ansi1)
+      .children(noteParts(this.note).map(parts => !parts.length ? div().h(6)
+        : h_flex().flex_wrap().items_center().gap(2).children(parts.map(p => p.cmd ? chip(p.cmd) : div().child(p.text)))));
+  }
+
+  copyCommand(cmd, cx) {
+    cx.write_to_clipboard(cmd);
+    this.copiedCmd = cmd; cx.notify();
+    cx.spawn(async cx => { await cx.sleep(1500); if (this.copiedCmd === cmd) { this.copiedCmd = null; cx.notify(); } });
+  }
+
   commit(cx) {
     if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
     const typed = this.message.trim(), m = this.mergeMsg;
@@ -1035,7 +1073,8 @@ export default class Changes extends View {
             (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).track_scroll(this.diffScroll).size_full())))
         .children(this.diffBarsView(t, size))
         .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))); })))
-      .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
+      // Errors (commit, sync…): the commands they suggest on a highlighted background, copied with a click.
+      .when(Boolean(this.note), (e) => e.child(this.noteView(t)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
         .child(syncing
