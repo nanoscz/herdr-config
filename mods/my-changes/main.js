@@ -674,6 +674,76 @@ export default class Changes extends View {
     cx.spawn(async cx => { await cx.sleep(1500); if (this.copiedCmd === cmd) { this.copiedCmd = null; cx.notify(); } });
   }
 
+  // VS Code's "Generate Commit Message": the claude CLI (print mode, a fast model) writes a one-line
+  // conventional commit title for what Commit would take (the staged changes, or everything when
+  // nothing is staged), in the style of the last commits. It goes into the commit box to review.
+  generateMessage(cx) {
+    const root = this.root, on = this.on, context = this.context;
+    if (!root || this.generating || this.busy || !this.files.length) return;
+    this.note = null;
+    const prompt = [
+      "Write the commit message title for the git diff given on standard input.",
+      "It MUST be a Conventional Commit: <type>(<scope>): <description>",
+      "- type: exactly one of feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert",
+      "- scope: the main area touched (a module, component or folder name in kebab-case); omit the parentheses only if no single area fits",
+      "- description: English, imperative mood, lowercase first letter, no trailing period",
+      "- one line, at most 72 characters in total",
+      "Recent commit titles of the repository, as a guide for the scopes in use:",
+      "{LOG}",
+      "Reply with the title only: no quotes, no code fences, no explanation.",
+    ].join("\n");
+    const script = [
+      'log=$(git log -15 --format=%s 2>/dev/null)',
+      'p=$(printf %s "$1" | awk -v l="$log" \'{ if ($0 == "{LOG}") print l; else print }\')',
+      'if git diff --cached --quiet; then { git diff HEAD --stat; git ls-files --others --exclude-standard | sed "s/^/new file: /"; git diff HEAD; }',
+      'else { git diff --cached --stat; git diff --cached; }; fi | head -c 60000 |',
+      // In the background with its pid in a file, so Stop can kill it (exec can't be cancelled).
+      'claude -p --model haiku --no-session-persistence --strict-mcp-config "$p" &',
+      'pid=$!; f="${TMPDIR:-/tmp}/herdr-commit-msg-$2.pid"; echo $pid > "$f"',
+      'wait $pid; code=$?; rm -f "$f"; exit $code',
+    ].join("\n");
+    const run = this.generating = { token: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, on };
+    // Always a Conventional Commit: a reply that isn't one is asked for again, then forced into shape.
+    const CONV = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._\/-]+\))?!?: \S.*$/;
+    const clean = out => (out || "").replace(/```[a-z]*/gi, "").split("\n").map(l => l.trim().replace(/^["'`]+|["'`]+$/g, "")).find(Boolean);
+    const shape = line => {
+      const m = /^(\w+)(\([^)]*\))?(!)?:\s*(.+)$/.exec(line);
+      const types = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"];
+      const valid = Boolean(m && types.includes(m[1].toLowerCase()));
+      const type = valid ? m[1].toLowerCase() : "chore";
+      const scope = valid && m[2] ? m[2].toLowerCase().replace(/\s+/g, "-") : "";
+      // Not a known type ("update: x"): the whole line is the description ("chore: update x").
+      let desc = (valid ? m[4] : line.replace(/^(\w+)(\([^)]*\))?!?:\s*/, "$1 ")).trim().replace(/\.$/, "");
+      desc = desc.charAt(0).toLowerCase() + desc.slice(1);
+      return `${type}${scope}${valid && m[3] ? "!" : ""}: ${desc}`;
+    };
+    cx.spawn(async cx => {
+      try {
+        let line = null;
+        for (let attempt = 0; attempt < 2 && !(line && CONV.test(line)); attempt++) {
+          const ask = attempt ? `${prompt}\nYour previous answer "${line}" was not a valid Conventional Commit. Answer again following the format exactly.` : prompt;
+          const r = await exec("sh", ["-c", script, "generate", ask, run.token], { cwd: root, on, timeout: 120000 });
+          if (!this.current(context) || this.generating !== run) return; // stopped, or another folder
+          const got = clean(r.stdout);
+          if (r.code !== 0 || !got) throw new Error((r.stderr || r.stdout || "no output").trim().split("\n").slice(-6).join("\n"));
+          line = got;
+        }
+        if (!CONV.test(line)) line = shape(line);
+        this.message = line.slice(0, 200); this.input.set_value(this.message);
+      } catch (e) { if (this.current(context) && this.generating === run) this.note = tr("generateFailed", { error: e?.message ?? e }); }
+      finally { if (this.generating === run) this.generating = null; cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  // Stops the generation: kills the claude process (its pid file) and forgets the run.
+  stopGenerate(cx) {
+    const run = this.generating;
+    if (!run) return;
+    this.generating = null; cx.notify();
+    exec("sh", ["-c", 'f="${TMPDIR:-/tmp}/herdr-commit-msg-$1.pid"; [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; exit 0', "stop", run.token], { on: run.on }).catch(() => null);
+  }
+
   commit(cx) {
     if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
     const typed = this.message.trim(), m = this.mergeMsg;
@@ -1325,7 +1395,10 @@ export default class Changes extends View {
       // Errors (commit, sync…): the commands they suggest on a highlighted background, copied with a click.
       .when(Boolean(this.note), (e) => e.child(this.noteView(t)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
-        .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
+        .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground))
+          .child(div().flex_none().child(this.generating
+            ? iconButton("commit-generate-stop", "stop", tr("stopGenerating"), t, cx => this.stopGenerate(cx))
+            : iconButton("commit-generate", "sparkles", tr("generateMessage"), t, cx => this.generateMessage(cx), Boolean(this.root && this.files.length && !this.busy)))))
         .child(syncing
           ? div().id("sync").h(32).px(14).flex().items_center().rounded(8).bg(t.accent).text_color("#ffffff").text_size(12).tooltip(syncing.tip)
             .when(this.busy, e => e.opacity(0.6)).when(!this.busy, e => e.cursor_pointer().hover(s => s.opacity(0.88)).on_click((_e, cx) => this.syncChanges(cx)))
