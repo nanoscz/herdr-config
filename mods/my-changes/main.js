@@ -873,19 +873,22 @@ export default class Changes extends View {
 
   // VS Code's "Discard All Changes" on the Changes group: tracked files go back to their staged (or
   // committed) version, untracked ones are deleted (to the Trash on this Mac). Staged changes stay.
-  // Conflicted files are left alone. Asks first (discarding).
+  // Conflicted files (a stash pop or merge that stopped) go back to their HEAD version, index
+  // included, which also clears the conflict. Asks first (discarding).
   discardPlan() {
     const one = this.discarding?.path;
-    const files = this.files.filter(f => f.unstaged && f.unstaged.status !== "!" && (!one || f.path === one));
-    return { tracked: files.filter(f => !f.fresh).map(f => f.path), untracked: files.filter(f => f.fresh).map(f => f.path) };
+    const files = this.files.filter(f => f.unstaged && (!one || f.path === one));
+    const clean = files.filter(f => f.unstaged.status !== "!");
+    return { tracked: clean.filter(f => !f.fresh).map(f => f.path), untracked: clean.filter(f => f.fresh).map(f => f.path),
+      conflicted: files.filter(f => f.unstaged.status === "!").map(f => f.path) };
   }
 
   discardAll(cx) {
-    const root = this.root, on = this.on, { tracked, untracked } = this.discardPlan();
+    const root = this.root, on = this.on, { tracked, untracked, conflicted } = this.discardPlan();
     this.discarding = null;
-    if (!root || (!tracked.length && !untracked.length)) return;
+    if (!root || (!tracked.length && !untracked.length && !conflicted.length)) return;
     // The open file's edits are being thrown away too.
-    if (this.edit && (tracked.includes(this.edit.path) || untracked.includes(this.edit.path))) { this.edit.ed.release(); this.edit = null; }
+    if (this.edit && [...tracked, ...untracked, ...conflicted].includes(this.edit.path)) { this.edit.ed.release(); this.edit = null; }
     this.discardBusy = true; cx.notify();
     cx.spawn(async cx => {
       const chunks = list => { const out = []; for (let i = 0; i < list.length; i += 200) out.push(list.slice(i, i + 200)); return out; };
@@ -893,6 +896,15 @@ export default class Changes extends View {
       try {
         for (const paths of chunks(tracked)) {
           const r = await exec("git", ["restore", "--worktree", "--", ...paths], { cwd: root, on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        }
+        // Conflicted: HEAD's version in the index and on disk. One that HEAD doesn't have (added on
+        // the other side) is removed from the index and from disk.
+        for (const path of conflicted) {
+          const inHead = this.hasHead && (await exec("git", ["cat-file", "-e", `HEAD:${path}`], { cwd: root, on })).code === 0;
+          const r = inHead
+            ? await exec("git", ["checkout", "HEAD", "--", path], { cwd: root, on })
+            : await exec("git", ["rm", "-f", "-q", "--", path], { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         }
         for (const paths of chunks(untracked)) {
@@ -910,8 +922,9 @@ export default class Changes extends View {
   }
 
   discardView(t) {
-    const { tracked, untracked } = this.discardPlan(), trash = !this.on && window()?.platform === "macos", one = this.discarding?.path;
+    const { tracked, untracked, conflicted } = this.discardPlan(), trash = !this.on && window()?.platform === "macos", one = this.discarding?.path;
     const lines = [];
+    if (conflicted.length) lines.push(tr("discardConflicted", { n: conflicted.length }));
     if (tracked.length) lines.push(tr("discardTracked", { n: tracked.length }));
     if (untracked.length) lines.push(tr(trash ? "discardUntrackedTrash" : "discardUntrackedForever", { n: untracked.length }));
     lines.push(tr("discardKeepsStaged"));
@@ -1133,19 +1146,24 @@ export default class Changes extends View {
   rowAction(id, icon, tip, t, run) { return iconButton(id, icon === "+" ? "mods/workspace-chrome/plus.svg" : "mods/workspace-chrome/minus.svg", tip, t, run); }
 
 
+  // A row's buttons show only while the pointer is over it (invisible keeps their room: no jump).
+  hoverTrack(id) { return (over, cx) => { if (over) { if (this.hoverRow !== id) { this.hoverRow = id; cx.notify(); } } else if (this.hoverRow === id) { this.hoverRow = null; cx.notify(); } }; }
+  onHover(id, el) { return el.when(this.hoverRow !== id, e => e.invisible()); }
+
   listRow(r, t) {
     if (r.head) {
       const g = r.g, staged = g.key === "staged";
+      const hid = `head-${g.key}`;
       return h_flex().id(`change-head-${g.key}`).h(ROW).flex_none().px(4).gap(6).items_center().rounded(4).cursor_pointer()
-        .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.toggleDir(`#${g.key}`, cx))
+        .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.toggleDir(`#${g.key}`, cx)).on_hover(this.hoverTrack(hid))
         .child(svg(`mods/my-files/chevron-${r.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(g.label))
-        .child(staged ? h_flex().gap(2)
+        .child(this.onHover(hid, staged ? h_flex().gap(2)
             .child(iconButton("stash-staged", "stash", tr("stashStaged"), t, cx => this.stashPush(cx, true), !this.busy))
             .child(this.rowAction(`unstage-all`, "−", tr("unstageAll"), t, cx => this.unstageAll(cx)))
           : h_flex().gap(2)
             .child(iconButton("discard-all", "undo", tr("discardAll"), t, cx => { this.discarding = { all: true }; this.handle.focus(); cx.notify(); }, !this.discardBusy))
-            .child(this.rowAction(`stage-all`, "+", tr("stageAll"), t, cx => this.stageAll(cx))))
+            .child(this.rowAction(`stage-all`, "+", tr("stageAll"), t, cx => this.stageAll(cx)))))
         .child(div().px(6).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(g.files.length)));
     }
     const pad = 8 + r.depth * 16;
@@ -1156,19 +1174,20 @@ export default class Changes extends View {
       .child(div().flex_1().min_w(0).truncate().child(r.label));
     const f = r.f, st = r.st, name = f.path.split("/").pop(), staged = r.sec === "staged";
     const selected = this.open === f.path && (this.openSec ?? this.secOf(f)) === r.sec;
+    const hid = `file-${r.sec}-${f.path}`;
     return h_flex().id(`change-${r.sec}-${f.path}`).h(ROW).flex_none().pl(pad + (r.list ? 0 : 18)).pr(8).gap(6).items_center().rounded(4).cursor_pointer()
-      .when(selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.goSec(f.path, r.sec, cx))
+      .when(selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.goSec(f.path, r.sec, cx)).on_hover(this.hoverTrack(hid))
       .child(image(fileIcon(name)).size(16).flex_none())
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .child(div().flex_none().max_w(260).truncate().when(st.status === "D", e => e.line_through()).child(name))
         .when(Boolean(r.list), el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(f.path.split("/").slice(0, -1).join("/")))))
       .when(st.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${st.add}`)))
       .when(st.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${st.del}`)))
-      .child(staged ? this.rowAction(`unstage-${f.path}`, "−", tr("unstageFile"), t, cx => this.unstageFile(f.path, cx))
+      .child(this.onHover(hid, staged ? this.rowAction(`unstage-${f.path}`, "−", tr("unstageFile"), t, cx => this.unstageFile(f.path, cx))
         : h_flex().gap(2)
-          .when(st.status !== "!", el => el.child(iconButton(`discard-${f.path}`, "undo", tr("discardFile"), t,
-            cx => { this.discarding = { path: f.path }; this.handle.focus(); cx.notify(); }, !this.discardBusy)))
-          .child(this.rowAction(`stage-${f.path}`, "+", tr("stageFile"), t, cx => this.stageFile(f.path, cx))))
+          .child(iconButton(`discard-${f.path}`, "undo", tr("discardFile"), t,
+            cx => { this.discarding = { path: f.path }; this.handle.focus(); cx.notify(); }, !this.discardBusy))
+          .child(this.rowAction(`stage-${f.path}`, "+", tr("stageFile"), t, cx => this.stageFile(f.path, cx)))))
       .child(div().w(12).flex_none().text_right().text_size(11).text_color(st.status === "A" || st.status === "U" ? t.ansi2 : st.status === "D" || st.status === "!" ? t.ansi1 : t.blocked).child(st.status));
   }
 
