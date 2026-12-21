@@ -8,7 +8,7 @@ import { highlightFile } from "./highlight.js";
 
 const TAB = 2;
 // Above this size, highlight only the chunks of lines on screen (Herdr interrupts slow renders).
-const BIG = 30000, CHUNK = 120;
+const BIG = 12000, CHUNK = 120;
 const isWord = c => /[A-Za-z0-9_$\u00C0-\uFFFF]/.test(c ?? "");
 // Visual column of `col` in `line` (tabs drawn as TAB spaces, as highlight.js does).
 const vcol = (line, col) => { let v = 0; for (let i = 0; i < col && i < line.length; i++) v += line[i] === "\t" ? TAB : 1; return v; };
