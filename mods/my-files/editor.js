@@ -9,6 +9,24 @@ import { highlightFile } from "./highlight.js";
 const TAB = 2;
 // Above this size, highlight only the chunks of lines on screen (Herdr interrupts slow renders).
 const BIG = 12000, CHUNK = 120;
+const LINK = "#4daafc"; // VS Code's link blue (Cmd+hover)
+// Splits a line's runs so columns [a, b) of the hovered link come out as their own, marked runs.
+function linkRuns(runs, link) {
+  if (!link) return runs;
+  const out = [];
+  let at = 0;
+  for (const [x, col] of runs) {
+    const end = at + x.length, s = Math.max(at, link.a), e = Math.min(end, link.b);
+    if (s >= e) out.push([x, col]);
+    else {
+      if (s > at) out.push([x.slice(0, s - at), col]);
+      out.push([x.slice(s - at, e - at), col, true]);
+      if (e < end) out.push([x.slice(e - at), col]);
+    }
+    at = end;
+  }
+  return out;
+}
 const isWord = c => /[A-Za-z0-9_$\u00C0-\uFFFF]/.test(c ?? "");
 // Visual column of `col` in `line` (tabs drawn as TAB spaces, as highlight.js does).
 const vcol = (line, col) => { let v = 0; for (let i = 0; i < col && i < line.length; i++) v += line[i] === "\t" ? TAB : 1; return v; };
@@ -323,6 +341,10 @@ export class CodeEditor {
     this.focus.focus();
     if (!e.local_position) return;
     const p = this.pointAt(e.local_position);
+    // Cmd+click on a link (Files: an import), like VS Code's Go to Definition.
+    if (e.modifiers?.platform && !e.modifiers?.shift && this.linkAt && this.onLinkClick && e.click_count === 1 && this.linkAt(p)) {
+      this.cursor = p; this.anchor = null; this.goal = null; this.link = null; this.onLinkClick(p, cx); cx.notify(); return;
+    }
     if (e.click_count === 2) { // select word
       this.anchor = { line: p.line, col: this.wordLeft(p.line, Math.min(p.col + 1, this.lines[p.line].length)) };
       this.cursor = { line: p.line, col: this.wordRight(p.line, p.col) };
@@ -334,7 +356,18 @@ export class CodeEditor {
     }
     this.goal = null; cx.notify();
   }
+  // While Cmd is held, the link under the pointer (linkAt(p) → { a, b } columns) is underlined.
+  hoverLink(e, cx) {
+    let next = null;
+    if (e.modifiers?.platform && this.linkAt && e.local_position && !this.dragging) {
+      const p = this.pointAt(e.local_position), r = this.linkAt(p);
+      if (r) next = { line: p.line, a: r.a, b: r.b };
+    }
+    const cur = this.link;
+    if (cur?.line !== next?.line || cur?.a !== next?.a || cur?.b !== next?.b) { this.link = next; cx.notify(); }
+  }
   mouseMove(e, cx) {
+    this.hoverLink(e, cx);
     if (this.bars.drag) { if (this.bars.mouseMove(e)) cx.notify(); return; }
     if (this.bars.mouseMove(e)) cx.notify();
     if (this.hunkActions && e.local_position) {
@@ -384,6 +417,8 @@ export class CodeEditor {
         if (dx && this.maxX > 0) { const before = this.xoff; this.setX(this.xoff - dx); if (this.xoff !== before) { this.bars.poke(); cx.notify(); } }
       })
       .on_mouse_move((e, cx) => this.mouseMove(e, cx))
+      .on_modifiers_changed((e, cx) => { if (!e.modifiers?.platform && this.link) { this.link = null; cx.notify(); } })
+      .when(Boolean(this.link), el => el.cursor_pointer())
       // Measures the font's real cell width once.
       .child(div().id("code-measure").absolute().top(0).left(0).invisible().whitespace_nowrap().font_family(font.font_family).text_size(size)
         .on_size_change((s, cx) => { const w = s.width / 100; if (w > 0 && Math.abs(w - (this.charW ?? 0)) > 0.01) { this.charW = w; cx.notify(); } })
@@ -419,7 +454,8 @@ export class CodeEditor {
               }
               row = row.child(div().w(gutter).flex_none().text_right().pr(16).text_color(i === cur.line ? colors.text : t.dim).child(String(i + 1) + (view ? (added ? " +" : "  ") : "")))
                 .child(h_flex().flex_1().min_w(0).h_full().items_center().overflow_hidden()
-                  .child(h_flex().flex_none().ml(-xoff).children((this.rowAt(i, colors, fns) ?? []).map(([x, col]) => div().flex_none().text_color(col).child(x)))));
+                  .child(h_flex().flex_none().ml(-xoff).children(linkRuns(this.rowAt(i, colors, fns) ?? [], this.link?.line === i && !line.includes("\t") ? this.link : null)
+                    .map(([x, col, link]) => div().flex_none().text_color(link ? LINK : col).when(Boolean(link), d => d.underline()).child(x)))));
               const caret = vcol(line, cur.col) * cw - xoff;
               if (focused && i === cur.line && caret >= 0) row = row.child(div().absolute().top(2).h(lh - 4).w(2).left(gutter + caret).bg(colors.cursor ?? t.foreground));
               out.push(row);

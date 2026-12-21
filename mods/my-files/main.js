@@ -66,6 +66,45 @@ function location() {
 }
 const key = () => JSON.stringify(location());
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+// Where `name` is declared in `text`: { line, col } (0-based) or null. Functions, classes, types,
+// variables; with `members`, also class methods, accessors and properties (a call statement like
+// "  save();" is not a declaration, except in a .d.ts-like line "save(): void;").
+const MODS = "(?:@[\\w$.]+(?:\\([^)]*\\))?\\s+)*(?:(?:export|default|declare|public|private|protected|static|readonly|async|override|abstract|get|set|accessor)\\s+)*";
+function findDecl(text, name, members, inType = null) {
+  if (!text || !name) return null;
+  const esc = name.replace(/\$/g, "\\$");
+  const top = new RegExp(`^\\s*${MODS}(?:class|interface|type|enum|function\\*?|const|let|var|namespace)\\s+${esc}\\b`);
+  const method = new RegExp(`^\\s*${MODS}\\*?\\s*${esc}\\s*(?:<[^>]*>)?\\s*\\(`);
+  const prop = new RegExp(`^\\s*${MODS}${esc}\\s*[?!]?\\s*(?::|=(?!=))`);
+  const lines = text.split("\n");
+  let fallback = null, first = 0;
+  // A member of a known type: search from its class / interface on (another class may share the name).
+  if (inType) { const re = new RegExp(`\\b(?:class|interface)\\s+${inType.replace(/\$/g, "\\$")}\\b`); const k = lines.findIndex(l => re.test(l)); if (k >= 0) first = k; }
+  for (let i = first; i < lines.length; i++) {
+    const l = lines[i];
+    if (top.test(l)) return { line: i, col: Math.max(0, l.search(new RegExp(`\\b${esc}\\b`))) };
+    if (!members || fallback) continue;
+    if ((method.test(l) && (!/\)\s*;\s*$/.test(l) || /\)\s*:\s*[^;]+;\s*$/.test(l))) || prop.test(l)) fallback = { line: i, col: Math.max(0, l.search(new RegExp(`\\b${esc}\\b`))) };
+  }
+  return fallback;
+}
+// The type of a field, parameter or variable `name` in `text`: "x: Type", "x = inject(Type)" or "x = new Type(".
+function typeOf(text, name) {
+  const esc = name.replace(/\$/g, "\\$");
+  const m = new RegExp(`\\b${esc}\\s*[?!]?\\s*:\\s*(?:readonly\\s+)?([A-Za-z_$][\\w$]*)`).exec(text)
+    ?? new RegExp(`\\b${esc}\\s*=\\s*inject\\s*(?:<[^>]*>)?\\(\\s*([A-Za-z_$][\\w$]*)`).exec(text)
+    ?? new RegExp(`\\b${esc}\\s*=\\s*new\\s+([A-Za-z_$][\\w$]*)`).exec(text);
+  return m ? m[1] : null;
+}
+// A relative path without "." and ".." steps ("src/app/../x/./y" → "src/x/y"); a leading ".." stays.
+const norm = path => {
+  const out = [];
+  for (const part of path.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === ".." && out.length && out.at(-1) !== "..") out.pop(); else out.push(part);
+  }
+  return out.join("/");
+};
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 // Atom One Dark–style mapping from the active theme's colors.
 // Exact token colors for themes whose background matches (VS Code palettes).
@@ -233,6 +272,142 @@ export default class Files extends View {
     if (this.file === rel) { if (this.lineRequest) { this.lineRequest = null; this.revealLine(req, cx); } }
     else { this.focusOpened = rel; this.go(rel, cx); }
     cx.notify();
+  }
+
+  // ---------- Cmd+click: go to definition, like VS Code (imports, methods and properties)
+  // - a quoted path of an import line, or a name an import brings in: the file it comes from (at the
+  //   name's declaration);
+  // - this.foo / foo(): where foo is declared in this file;
+  // - this.service.save(), service.save(), Class.save(): save in the file of service's type (from the
+  //   constructor, a field, inject(Type) or new Type) or of the imported Class.
+  // While Cmd is held the editor underlines what linkAt finds under the pointer. Only text is read:
+  // no compiler, so a name declared twice resolves to the first one.
+  importLinkAt(p) {
+    const ed = this.ed;
+    if (!ed) return null;
+    const line = ed.lines[p.line] ?? "", col = p.col;
+    if (/\b(import|from|require|export|@import|@use|@forward|templateUrl|styleUrls?|loadChildren|loadComponent)\b/.test(line))
+      for (const m of line.matchAll(/(['"`])([^'"`\n]+?)\1/g))
+        if (col >= m.index && col < m.index + m[0].length) return { a: m.index + 1, b: m.index + 1 + m[2].length, kind: "import", spec: m[2], name: null };
+    let a = col, b = col;
+    while (a > 0 && /[\w$]/.test(line[a - 1])) a--;
+    while (b < line.length && /[\w$]/.test(line[b])) b++;
+    const word = line.slice(a, b);
+    if (!word || !/^[A-Za-z_$]/.test(word)) return null;
+    const { map, text } = this.importedNames();
+    // A member: what comes before the dot says where to look.
+    // A chain broken over lines ("this.http\n  .get(…)"): the receiver ends the line above.
+    let head = line.slice(0, a);
+    if (/^\s*\??\.\s*$/.test(head) && p.line > 0) head = ed.lines[p.line - 1].trimEnd() + ".";
+    const before = /(?:([\w$]+)\s*[?!]?\s*\.\s*)?([\w$]+|\))\s*[?!]?\s*\.\s*$/.exec(head);
+    if (before) {
+      const recv = before[2], outer = before[1];
+      if (recv === ")" || recv === "super") return null;
+      if (recv === "this") {
+        const at = findDecl(text, word, true);
+        return at && at.line !== p.line ? { a, b, kind: "local", ...at } : null;
+      }
+      if (outer && outer !== "this") return null; // a.b.c: b's type isn't known
+      const imported = map.get(recv);
+      if (imported && /^[A-Z]/.test(recv)) return { a, b, kind: "member", spec: imported.spec, member: word, type: imported.name };
+      const type = typeOf(text, recv);
+      if (!type) return null;
+      const typeImport = map.get(type);
+      if (typeImport) return { a, b, kind: "member", spec: typeImport.spec, member: word, type: typeImport.name };
+      const at = findDecl(text, word, true); // a class of this same file
+      return at && at.line !== p.line ? { a, b, kind: "local", ...at } : null;
+    }
+    const hit = map.get(word);
+    if (hit) return { a, b, kind: "import", spec: hit.spec, name: hit.name };
+    const at = findDecl(text, word, false);
+    return at && at.line !== p.line ? { a, b, kind: "local", ...at } : null;
+  }
+
+  // Every name the open file imports → { spec, name in the module }, and the text, kept until it changes.
+  importedNames() {
+    const ed = this.ed;
+    if (this.importsCache?.ed === ed && this.importsCache.version === ed.version) return this.importsCache;
+    const map = new Map(), text = ed.lines.join("\n");
+    for (const m of text.matchAll(/import\s+(?:type\s+)?([\s\S]*?)\s+from\s*(['"])([^'"]+)\2/g)) {
+      if (m[1].length > 2000) continue;
+      for (const part of m[1].replace(/[{}]/g, ",").split(",")) {
+        const t = part.trim().replace(/^type\s+/, "");
+        if (!t) continue;
+        const alias = /^(?:\*\s+as\s+)?([\w$]+)(?:\s+as\s+([\w$]+))?$/.exec(t);
+        if (!alias) continue;
+        const local = alias[2] ?? alias[1], orig = t.startsWith("*") ? null : alias[1];
+        if (!map.has(local)) map.set(local, { spec: m[3], name: orig });
+      }
+    }
+    return this.importsCache = { ed, version: ed.version, map, text };
+  }
+
+  followImport(p, cx) {
+    const from = this.file, hit = this.importLinkAt(p), root = this.root;
+    if (!from || !hit || this.on) return;
+    const open = (path, at) => setShared("files.openRequest", { path: under(root, path), dir: false, line: at?.line ?? null, column: at?.column ?? null, at: Date.now() });
+    // Opened by the 100 ms timer (takeOpenRequest), like a terminal link: a load started from a click doesn't run.
+    if (hit.kind === "local") { open(from, { line: hit.line + 1, column: hit.col + 1 }); return; }
+    cx.spawn(async cx => {
+      const target = await this.resolveImport(hit.spec, from).catch(() => null);
+      if (this.file !== from || this.root !== root) return;
+      if (!target) { notify({ title: tr("importNotFound"), body: hit.spec }); return; }
+      const name = hit.kind === "member" ? hit.member : hit.name;
+      let at = null;
+      if (name) {
+        const text = await readTextFile(under(root, target), { on: this.on }).catch(() => null);
+        const d = findDecl(text ?? "", name, hit.kind === "member", hit.type ?? null);
+        if (d) at = { line: d.line + 1, column: d.col + 1 };
+      }
+      open(target, at);
+      cx.notify();
+    });
+  }
+
+  // The project's TypeScript path aliases (compilerOptions.baseUrl / paths in tsconfig.json).
+  async tsPaths() {
+    if (this.tsCache?.root === this.root) return this.tsCache;
+    const out = { root: this.root, base: "", paths: {}, baseUrl: false };
+    const text = await readTextFile(under(this.root, "tsconfig.json"), { on: this.on }).catch(() => null);
+    try {
+      const json = JSON.parse((text ?? "{}").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "").replace(/,(\s*[}\]])/g, "$1"));
+      const o = json.compilerOptions ?? {};
+      out.base = norm(o.baseUrl ?? "."); out.baseUrl = Boolean(o.baseUrl); out.paths = o.paths ?? {};
+    } catch {}
+    return this.tsCache = out;
+  }
+
+  // The project file an import names (relative to the root), or null.
+  async resolveImport(spec, from) {
+    const root = this.root, on = this.on, dir = from.split("/").slice(0, -1).join("/");
+    const join = (a, b) => norm(a ? `${a}/${b}` : b);
+    const bases = [];
+    if (spec.startsWith(".")) bases.push(join(dir, spec));
+    else if (!spec.startsWith("/") && !/^[a-z]+:/i.test(spec)) {
+      const ts = await this.tsPaths();
+      for (const [pat, targets] of Object.entries(ts.paths)) {
+        const star = pat.endsWith("*"), pre = star ? pat.slice(0, -1) : pat;
+        if (star ? spec.startsWith(pre) : spec === pat)
+          for (const t of targets) bases.push(join(ts.base, star ? t.replace("*", spec.slice(pre.length)) : t));
+      }
+      if (ts.baseUrl) bases.push(join(ts.base, spec));
+      bases.push(join(dir, spec), norm(spec)); // styles and templates: next to the file, or from the root
+      const pkg = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0], sub = spec.slice(pkg.length);
+      if (!sub) {
+        const json = await readTextFile(under(root, `node_modules/${pkg}/package.json`), { on }).catch(() => null);
+        try { const p = JSON.parse(json ?? ""); for (const k of ["types", "typings", "module", "main"]) if (typeof p[k] === "string") bases.push(join(`node_modules/${pkg}`, p[k])); } catch {}
+      }
+      bases.push(`node_modules/${pkg}${sub}`);
+    }
+    const EXTS = [".ts", ".tsx", ".d.ts", ".js", ".mjs", ".jsx", ".json", ".scss", ".sass", ".css", ".less", ".html"];
+    const tries = [];
+    for (const b of bases.filter(b => b && !b.startsWith(".."))) {
+      const name = b.split("/").pop(), parent = b.slice(0, -name.length);
+      tries.push(b, ...EXTS.map(e => b + e), `${parent}_${name}.scss`, `${parent}_${name}`, ...EXTS.map(e => `${b}/index${e}`));
+    }
+    if (!tries.length) return null;
+    const r = await exec("sh", ["-c", 'for f do [ -f "$f" ] && { printf %s "$f"; exit 0; }; done; exit 1', "sh", ...new Set(tries)], { cwd: root, on });
+    return r.code === 0 && r.stdout ? r.stdout : null;
   }
 
   // Puts the cursor on a 1-based line (and column) and scrolls it into view, a few lines from the top.
@@ -779,6 +954,8 @@ export default class Files extends View {
         this.lines = null; this.fns = new Set();
         if (this.mode === "view") {
           this.ed = new CodeEditor(text, { readonly: Boolean(on), onChange: () => this.updateDirty(), ext }, cx);
+          this.ed.linkAt = p => this.importLinkAt(p);
+          this.ed.onLinkClick = (p, cx) => this.followImport(p, cx);
           this.ed.blocks = inlineConflicts(this.ed);
         }
         if (JS_EXTS.has(ext) && !on) this.resolveFunctions(path, text, root, context, cx);
