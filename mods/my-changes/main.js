@@ -149,6 +149,7 @@ function diffRows(lines) {
 export default class Changes extends View {
   init(_props, cx) {
     this.files = []; this.rows = []; this.longest = 0; this.gutterChars = 4; this.message = ""; this.handle = cx.focus_handle();
+    this.stashes = []; this.stashFiles = new Map(); this.stashOpen = null;
     this.makeInput("");
     this.refresh(cx);
     cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c === "save") await this.saveEdit(cx); cx.notify(); } });
@@ -208,6 +209,7 @@ export default class Changes extends View {
       this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0 }; this.root = null; this.files = []; this.open = null;
       this.setLines([]); this.message = ""; this.input.set_value(""); this.mergeMsg = null; this.sync = null; this.error = null; this.note = null; this.closed = false; this.limited = false;
+      this.stashes = []; this.stashFiles = new Map(); this.stashOpen = null; this.droppingStash = null;
       this.loading = false;
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
@@ -302,14 +304,23 @@ export default class Changes extends View {
             if (remotes.length) sync = { branch, publish: remotes.includes("origin") ? "origin" : remotes[0] };
           }
         }
+        // git stash list: newest first. Keyed by commit (stash@{n} shifts when one is dropped).
+        const sl = await git(["stash", "list", "--format=%H%x1f%gd%x1f%gs%x1f%cr"]);
+        const stashes = sl.code !== 0 ? [] : sl.stdout.split("\n").filter(Boolean).map(l => {
+          const [hash, ref, msg, when] = l.split("\x1f");
+          return { hash, ref, msg: msg ?? "", when: when ?? "" };
+        });
         if (!this.current(context)) return;
+        this.stashes = stashes;
+        for (const h of [...this.stashFiles.keys()]) if (!stashes.some(x => x.hash === h)) this.stashFiles.delete(h);
+        if (this.stashOpen && !stashes.some(x => x.hash === this.stashOpen.hash)) { this.stashOpen = null; this.setLines([]); }
         this.sync = sync;
         this.applyMergeMessage(mergeMsg);
         this.root = root; this.on = on; this.hasHead = hasHead; this.files = files; this.limited = entries.length > 1000; this.error = null;
         this.publishCount(entries.length);
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
         // The first file's diff shows until you pick another.
-        if (!this.open && !this.closed && files.length) { this.open = files[0].path; this.openSec = null; }
+        if (!this.open && !this.closed && !this.stashOpen && files.length) { this.open = files[0].path; this.openSec = null; }
         if (this.open) { // the open file left the group it was opened from: show it from the other one
           const f = files.find(x => x.path === this.open), sec = this.secOf(f);
           if (sec !== this.openSec && !(this.edit && this.edit.dirty)) { this.openSec = sec; if (sec === "staged") this.closeEdit(); }
@@ -375,7 +386,7 @@ export default class Changes extends View {
 
   setLines(lines) {
     this.rows = diffRows(lines); this.diffX = 0;
-    const ext = langOf(this.open ?? "");
+    const ext = langOf(this.stashOpen?.path ?? this.open ?? "");
     this.colors = null;
     if (supported(ext)) { this.colors = codeColors(theme()); highlightDiff(this.rows, this.colors, ext); }
     this.longest = Math.max(0, ...this.rows.map(row => displayColumns(row.text)));
@@ -581,7 +592,7 @@ export default class Changes extends View {
   goForward(cx) { this.step(1, cx); }
 
   pick(path, cx) {
-    this.closeEdit();
+    this.closeEdit(); this.stashOpen = null;
     this.open = this.open === path ? null : path; this.setLines([]); this.note = null; this.conflictDisk = null;
     this.closed = !this.open;
     const context = this.context;
@@ -911,6 +922,213 @@ export default class Changes extends View {
     });
   }
 
+  // ---------- stashes (VS Code's Stash / Apply / Pop / Drop, and browsing what each one holds)
+  // `git stash push`: every change, untracked files included (or only the staged ones). The commit
+  // box's text, when there is one, becomes the stash message.
+  stashPush(cx, staged = false) {
+    const msg = this.message.trim();
+    const args = ["stash", "push", ...(staged ? ["--staged"] : ["--include-untracked"]), ...(msg ? ["-m", msg] : [])];
+    this.stashRun(args, cx, () => { if (msg) { this.message = ""; this.input.set_value(""); } });
+  }
+  // Runs a stash command; a failure (a pop that conflicts…) shows in the note, commands copyable.
+  stashRun(args, cx, done) {
+    const root = this.root, on = this.on, context = this.context;
+    if (!root || this.busy) return;
+    if (this.edit?.dirty) { notify({ title: tr("gitFailed"), body: tr("stashSaveFirst") }); return; }
+    this.busy = true; this.note = null; cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("git", args, { cwd: root, on });
+        if (!this.current(context)) return;
+        if (r.code !== 0) this.note = tr("stashFailed", { error: (r.stderr || r.stdout || "").trim() });
+        else done?.();
+      } catch (e) { if (this.current(context)) this.note = tr("stashFailed", { error: String(e?.message ?? e) }); }
+      finally {
+        this.busy = false;
+        // The open file may have changed on disk: reopen it from what git now says.
+        if (!this.showStashes) { this.closeEdit(); this.open = null; this.closed = false; this.setLines([]); }
+        else if (this.beforeStashes) this.beforeStashes.open = null; // the files changed: start again from the first
+        this.refresh(cx, true); cx.notify();
+      }
+    });
+  }
+  stashApply(st, cx) { this.stashRun(["stash", "apply", st.ref], cx); }
+  stashPop(st, cx) { this.stashRun(["stash", "pop", st.ref], cx); }
+  stashDrop(st, cx) {
+    this.droppingStash = null;
+    if (this.stashOpen?.hash === st.hash) { this.stashOpen = null; this.setLines([]); }
+    this.stashRun(["stash", "drop", st.ref], cx);
+  }
+
+  // The Stashes modal: stashes and their files on the left, the picked file's diff on the right.
+  // It borrows the diff view, so the open file is put back when it closes.
+  toggleStashes(cx) {
+    if (!this.showStashes) {
+      if (this.edit?.dirty) { notify({ title: tr("stashes"), body: tr("stashSaveFirst") }); return; }
+      this.showStashes = true; this.beforeStashes = { open: this.open, sec: this.openSec };
+      this.handle.focus(); cx.notify(); return;
+    }
+    this.showStashes = false; this.droppingStash = null;
+    const back = this.beforeStashes; this.beforeStashes = null;
+    if (this.stashOpen) {
+      this.stashOpen = null; this.setLines([]); this.open = null; this.closed = false;
+      if (back?.open && this.files.some(f => f.path === back.open)) { this.openSec = back.sec; this.pick(back.open, cx); }
+      else this.refresh(cx, true);
+    }
+    cx.notify();
+  }
+
+  stashListRows() {
+    const rows = [];
+    for (const st of this.stashes) {
+      const unfolded = this.stashUnfolded?.has(st.hash), files = this.stashFiles.get(st.hash);
+      rows.push({ stash: st, open: unfolded });
+      if (!unfolded) continue;
+      if (!files || files.loading) rows.push({ stashNote: tr("loadingChanges"), st });
+      else if (files.error) rows.push({ stashNote: files.error, st });
+      else if (this.stashTree()) for (const r of this.treeRows(files, `stash:${st.hash}`).rows) rows.push(r.dir ? { stashDir: r, st } : { stashFile: r.f, st, depth: r.depth, tree: true });
+      else for (const f of files) rows.push({ stashFile: f, st });
+    }
+    return rows;
+  }
+  // Stash files as a tree or a list: the Changes list's choice until switched here.
+  stashTree() { return this.stashView ? this.stashView === "tree" : this.asTree(); }
+
+  stashModal(t, size) {
+    const close = cx => this.toggleStashes(cx), rows = this.stashListRows(), open = this.stashOpen;
+    return div().id("stash-backdrop").absolute().inset_0().bg("#00000066")
+      .on_mouse_down("left", (_e, cx) => close(cx))
+      .child(v_flex().id("stash-modal").absolute().top(16).bottom(16).left(16).right(16).rounded(10).overflow_hidden()
+        .bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(h_flex().h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+          .child(svg("mods/my-files/stash.svg").size(14).flex_none().text_color(t.dim))
+          .child(div().font_semibold().child(tr("stashes")))
+          .child(div().px(6).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(this.stashes.length)))
+          .child(div().flex_1())
+          .child(iconButton("stash-view", this.stashTree() ? "list" : "list-tree", this.stashTree() ? tr("viewAsList") : tr("viewAsTree"), t,
+            cx => { this.stashView = this.stashTree() ? "list" : "tree"; cx.notify(); }))
+          .child(iconButton("stash-push", "stash", tr(this.message.trim() ? "stashWithMessage" : "stashAll"), t, cx => this.stashPush(cx), this.files.length > 0 && !this.busy))
+          .child(iconButton("stash-close", "mods/workspace-chrome/x.svg", tr("closeStashes"), t, close)))
+        .child(h_flex().flex_1().min_h(0).items_stretch()
+          .child(v_flex().id("stash-list").w(440).flex_none().h_full().overflow_y_scroll().p(6).border_r(1).border_color(t.border)
+            .children(rows.map(r => this.stashRows(r, t)))
+            .when(!this.stashes.length, e => e.child(div().p(8).text_color(t.dim).child(tr("noStashes")))))
+          .child(v_flex().flex_1().min_w(0).h_full()
+            .when(Boolean(open), e => e
+              .child(h_flex().flex_none().h(30).px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(12)
+                .child(div().min_w(0).truncate().text_color(t.dim).child(open?.path ?? ""))
+                .child(div().flex_1())
+                .child(div().px(8).py(1).text_color(t.dim).child(tr("stashReadOnly", { ref: open?.ref ?? "" }))))
+              .child(this.diffArea(t, size)))
+            .when(!open, e => e.child(div().p(12).text_size(12).text_color(t.dim).child(tr("stashPickFile")))))));
+  }
+
+  toggleStash(st, cx) {
+    this.stashUnfolded ??= new Set();
+    if (this.stashUnfolded.has(st.hash)) { this.stashUnfolded.delete(st.hash); cx.notify(); return; }
+    this.stashUnfolded.add(st.hash);
+    if (!this.stashFiles.has(st.hash)) this.loadStashFiles(st, cx);
+    cx.notify();
+  }
+
+  // A stash commit's first parent is HEAD when it was made; it holds the tracked changes, and its
+  // third parent (when there is one) the untracked files.
+  loadStashFiles(st, cx) {
+    const root = this.root, on = this.on, context = this.context, h = st.hash;
+    const git = args => exec("git", [...READ, ...args], { cwd: root, on });
+    this.stashFiles.set(h, { loading: true });
+    cx.spawn(async cx => {
+      try {
+        const r = await git(["diff", "--name-status", "--no-renames", "-z", `${h}^1`, h]);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        const parts = r.stdout.split("\0"), files = [];
+        for (let i = 0; i + 1 < parts.length; i += 2) if (parts[i]) files.push({ path: parts[i + 1], status: parts[i][0] === "D" ? "D" : parts[i][0] === "A" ? "A" : "M" });
+        if ((await git(["rev-parse", "--verify", "--quiet", `${h}^3`])).code === 0) {
+          const u = await git(["ls-tree", "-r", "--name-only", "-z", `${h}^3`]);
+          for (const path of u.stdout.split("\0").filter(Boolean)) files.push({ path, status: "U", untracked: true });
+        }
+        files.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+        if (this.current(context)) this.stashFiles.set(h, files);
+      } catch (e) { if (this.current(context)) this.stashFiles.set(h, { error: String(e?.message ?? e) }); }
+      cx.notify();
+    });
+  }
+
+  // Shows one file of a stash in the diff area, read-only.
+  openStashFile(st, f, cx) {
+    this.closeEdit();
+    this.open = null; this.closed = true; this.note = null; this.conflictDisk = null;
+    this.stashOpen = { hash: st.hash, ref: st.ref, path: f.path };
+    this.setLines([]);
+    const root = this.root, on = this.on, context = this.context, h = st.hash, want = this.stashOpen;
+    cx.spawn(async cx => {
+      let lines;
+      try {
+        if (f.untracked) {
+          const r = await exec("git", [...READ, "show", `${h}^3:${f.path}`], { cwd: root, on });
+          if (r.code !== 0) throw new Error(r.stderr.trim());
+          const text = r.stdout;
+          lines = text.includes("\0") ? ["Binary file · no text diff"]
+            : [`@@ -0,0 +1,${countLines(text)} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
+        } else {
+          const r = await exec("git", [...READ, "diff", "--no-ext-diff", "--no-textconv", "--no-color", `${h}^1`, h, "--", f.path], { cwd: root, on });
+          if (r.code !== 0) throw new Error(r.stderr.trim());
+          const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex(l => l.startsWith("@@"));
+          lines = first < 0 ? [tr("noTextDiff")] : all.slice(first);
+        }
+      } catch (e) { lines = [tr("cannotPreviewDiffError", { error: e?.message ?? e })]; }
+      if (this.current(context) && this.stashOpen === want) this.setLines(lines.slice(0, 1500).map(l => l.length > 4000 ? l.slice(0, 4000) + "… (line truncated)" : l));
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  stashRows(r, t) {
+    if (r.stash) {
+      const st = r.stash, on = !this.busy;
+      // Two lines (message, then ref · age); the chevron and buttons line up with the first one.
+      const top = el => h_flex().h(22).flex_none().items_center().child(el);
+      return h_flex().id(`stash-${st.hash}`).flex_none().pl(8).pr(6).py(3).gap(6).items_start().rounded(6).cursor_pointer()
+        .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.toggleStash(st, cx)).tooltip(`${st.ref} · ${st.msg}`)
+        .child(top(svg(`mods/my-files/chevron-${r.open ? "down" : "right"}.svg`).size(12).text_color(t.dim)))
+        .child(v_flex().flex_1().min_w(0).overflow_hidden()
+          .child(h_flex().h(22).items_center().child(div().w_full().truncate().child(st.msg.replace(/^On [^:]+: /, ""))))
+          .child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(`${st.ref} · ${st.when}`)))
+        .child(h_flex().h(22).flex_none().gap(2).items_center()
+          .child(iconButton(`stash-apply-${st.hash}`, "stash-apply", tr("stashApply"), t, cx => this.stashApply(st, cx), on))
+          .child(iconButton(`stash-pop-${st.hash}`, "stash-pop", tr("stashPop"), t, cx => this.stashPop(st, cx), on))
+          .child(iconButton(`stash-drop-${st.hash}`, "trash", tr("stashDrop"), t, cx => { this.droppingStash = st; this.handle.focus(); cx.notify(); }, on)));
+    }
+    if (r.stashNote) return div().id(`stash-note-${r.st.hash}`).h(ROW).flex_none().pl(44).flex().items_center().text_size(11.5).text_color(t.dim).child(r.stashNote);
+    if (r.stashDir) {
+      const d = r.stashDir;
+      return h_flex().id(`stash-dir-${d.key}`).h(ROW).flex_none().pl(28 + d.depth * 16).pr(8).gap(6).items_center().rounded(4).cursor_pointer()
+        .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.toggleDir(d.key, cx))
+        .child(svg(`mods/my-files/chevron-${d.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+        .child(image(folderIcon(d.last, d.open)).size(16).flex_none())
+        .child(div().flex_1().min_w(0).truncate().child(d.label));
+    }
+    const f = r.stashFile, st = r.st, name = f.path.split("/").pop();
+    const selected = this.stashOpen?.hash === st.hash && this.stashOpen.path === f.path;
+    return h_flex().id(`stash-file-${st.hash}-${f.path}`).h(ROW).flex_none().pl(r.tree ? 28 + r.depth * 16 + 18 : 44).pr(8).gap(6).items_center().rounded(4).cursor_pointer()
+      .when(selected, e => e.bg(t.selected)).hover(s => s.bg(t.hover)).on_click((_e, cx) => this.openStashFile(st, f, cx))
+      .child(image(fileIcon(name)).size(16).flex_none())
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+        .child(div().flex_none().max_w(260).truncate().when(f.status === "D", e => e.line_through()).child(name))
+        .when(!r.tree, el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(f.path.split("/").slice(0, -1).join("/")))))
+      .child(div().w(12).flex_none().text_right().text_size(11).text_color(f.status === "A" || f.status === "U" ? t.ansi2 : f.status === "D" ? t.ansi1 : t.blocked).child(f.status));
+  }
+
+  dropStashView(t) {
+    const st = this.droppingStash;
+    return confirmDialog("changes-stash-drop", t, {
+      title: tr("stashDropConfirm", { ref: st.ref }), lines: [st.msg, tr("stashDropForever")],
+      cancel: cx => { this.droppingStash = null; cx.notify(); },
+      confirm: cx => this.stashDrop(st, cx), confirmLabel: tr("stashDrop"),
+    });
+  }
+
   // A small square button inside a row; it does not open or fold the row.
   rowAction(id, icon, tip, t, run) { return iconButton(id, icon === "+" ? "mods/workspace-chrome/plus.svg" : "mods/workspace-chrome/minus.svg", tip, t, run); }
 
@@ -922,7 +1140,9 @@ export default class Changes extends View {
         .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.toggleDir(`#${g.key}`, cx))
         .child(svg(`mods/my-files/chevron-${r.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(g.label))
-        .child(staged ? this.rowAction(`unstage-all`, "−", tr("unstageAll"), t, cx => this.unstageAll(cx))
+        .child(staged ? h_flex().gap(2)
+            .child(iconButton("stash-staged", "stash", tr("stashStaged"), t, cx => this.stashPush(cx, true), !this.busy))
+            .child(this.rowAction(`unstage-all`, "−", tr("unstageAll"), t, cx => this.unstageAll(cx)))
           : h_flex().gap(2)
             .child(iconButton("discard-all", "undo", tr("discardAll"), t, cx => { this.discarding = { all: true }; this.handle.focus(); cx.notify(); }, !this.discardBusy))
             .child(this.rowAction(`stage-all`, "+", tr("stageAll"), t, cx => this.stageAll(cx))))
@@ -985,6 +1205,27 @@ export default class Changes extends View {
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
   }
 
+  // The diff of this.rows (the open file, or a stash's file in the Stashes modal).
+  diffArea(t, size) {
+    if (this.diffX > this.diffMaxX(size)) this.diffX = this.diffMaxX(size);
+    return div().id("changes-diff-area").flex_1().min_h(0).relative().overflow_hidden().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+        .on_size_change((s, cx) => {
+          const zoom = settings().zoom || 1, w = s.width / zoom, h = s.height / zoom;
+          if (w !== this.diffW || h !== this.diffH) { this.diffW = w; this.diffH = h; cx.notify(); }
+        })
+        // Sideways wheel (trackpad, or Shift + wheel) moves the diff horizontally, as in the Files editor.
+        .on_scroll_wheel((e, cx) => {
+          const dx = e.modifiers?.shift && !e.delta.x ? e.delta.y : e.delta.x;
+          if (dx && this.diffMaxX(size) > 0) { const before = this.diffX; this.setDiffX(this.diffX - dx, size); if (this.diffX !== before) { this.diffBars.poke(); cx.notify(); } }
+        })
+        .on_mouse_move((e, cx) => { if (this.diffBars.mouseMove(e)) cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => { if (this.diffBars.mouseUp()) cx.notify(); })
+        .child(div().size_full().overflow_hidden()
+          .child(div().ml(-this.diffX).w(Math.max(this.diffW, this.diffWidth(size))).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
+            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).track_scroll(this.diffScroll).size_full())))
+        .children(this.diffBarsView(t, size));
+  }
+
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
@@ -1001,6 +1242,9 @@ export default class Changes extends View {
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
+        if (this.droppingStash && e.key === "escape") { this.droppingStash = null; cx.stop_propagation(); cx.notify(); return; }
+        if (this.droppingStash && e.key === "enter") { this.stashDrop(this.droppingStash, cx); cx.stop_propagation(); return; }
+        if (this.showStashes && e.key === "escape") { this.toggleStashes(cx); cx.stop_propagation(); return; }
         if (this.discarding && e.key === "escape") { this.discarding = null; cx.stop_propagation(); cx.notify(); return; }
         if (this.discarding && e.key === "enter") { this.discardAll(cx); cx.stop_propagation(); return; }
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
@@ -1019,6 +1263,9 @@ export default class Changes extends View {
         .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(tr("nFiles", { n: this.files.length })))
         .child(iconButton("changes-view", this.asTree() ? "list" : "list-tree", this.asTree() ? tr("viewAsList") : tr("viewAsTree"), t,
           cx => { setShared("changes.view", this.asTree() ? "list" : "tree"); cx.notify(); }))
+        // Shows / hides the Stashes section (where stashing is done).
+        .when(Boolean(this.root), el => el.child(iconButton("changes-stashes", "stash", tr(this.showStashes ? "hideStashes" : "showStashes"), t,
+          cx => this.toggleStashes(cx)).when(Boolean(this.showStashes), e => e.bg(t.selected).text_color(t.foreground))))
         .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
       // overflow_y_scrollbar() wraps the list, so its flex sizing never reached the panel's layout.
       // List and diff are split by a draggable divider, like Spaces / Agents in the sidebar.
@@ -1054,25 +1301,8 @@ export default class Changes extends View {
       // The merge editor opened from "Changes only" takes the diff's place.
       .when(Boolean(this.merge) && !(this.edit && this.edit.path === this.open), el => el.child(v_flex().flex_1().min_h(0).relative()
         .child(this.merge.render(t, { font_family: settings().font_family ?? "JetBrains Mono", font_size: size }, this.editColors()))))
-      .when(!this.merge && !(this.edit && this.edit.path === this.open), el => {
-        if (this.diffX > this.diffMaxX(size)) this.diffX = this.diffMaxX(size);
-        return el.child(div().id("changes-diff-area").flex_1().min_h(0).relative().overflow_hidden().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        .on_size_change((s, cx) => {
-          const zoom = settings().zoom || 1, w = s.width / zoom, h = s.height / zoom;
-          if (w !== this.diffW || h !== this.diffH) { this.diffW = w; this.diffH = h; cx.notify(); }
-        })
-        // Sideways wheel (trackpad, or Shift + wheel) moves the diff horizontally, as in the Files editor.
-        .on_scroll_wheel((e, cx) => {
-          const dx = e.modifiers?.shift && !e.delta.x ? e.delta.y : e.delta.x;
-          if (dx && this.diffMaxX(size) > 0) { const before = this.diffX; this.setDiffX(this.diffX - dx, size); if (this.diffX !== before) { this.diffBars.poke(); cx.notify(); } }
-        })
-        .on_mouse_move((e, cx) => { if (this.diffBars.mouseMove(e)) cx.notify(); })
-        .on_mouse_up("left", (_e, cx) => { if (this.diffBars.mouseUp()) cx.notify(); })
-        .child(div().size_full().overflow_hidden()
-          .child(div().ml(-this.diffX).w(Math.max(this.diffW, this.diffWidth(size))).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
-            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).track_scroll(this.diffScroll).size_full())))
-        .children(this.diffBarsView(t, size))
-        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))); })))
+      .when(!this.merge && !(this.edit && this.edit.path === this.open) && !this.showStashes, el => el.child(this.diffArea(t, size)
+        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(tr("selectFile"))))))))
       // Errors (commit, sync…): the commands they suggest on a highlighted background, copied with a click.
       .when(Boolean(this.note), (e) => e.child(this.noteView(t)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
@@ -1089,6 +1319,8 @@ export default class Changes extends View {
       .when(Boolean(this.edit?.conflict) && this.edit?.path === this.open, el => el.child(conflictBanner("changes-conflict", t, this.open.split("/").pop(), {
         busy: this.edit.saving, overwrite: cx => this.saveEdit(cx, true), discard: cx => this.reloadEdit(cx),
         dismiss: cx => { this.edit.conflict = false; cx.notify(); }, bottom: 64 })))
-      .when(Boolean(this.discarding), el => el.child(this.discardView(t)));
+      .when(Boolean(this.discarding), el => el.child(this.discardView(t)))
+      .when(Boolean(this.showStashes), el => el.child(this.stashModal(t, size)))
+      .when(Boolean(this.droppingStash), el => el.child(this.dropStashView(t)));
   }
 }
