@@ -135,7 +135,7 @@ export function highlight(src, C = ONE_DARK, fns = new Set()) {
       if (!afterMember && word === "import") inImport = true;
       else if (!afterMember && word === "from") inImport = false;
       const value = after === ":" && src[nextNonSpace(j) + 1] !== ":" ? /^[A-Za-z_$][\w$]*/.exec(src.slice(nextNonSpace(nextNonSpace(j) + 1))) : null;
-      if (!afterMember && KEYWORDS.has(word)) color = word === "this" || word === "super" ? C.variable : C.keyword;
+      if (!afterMember && KEYWORDS.has(word)) color = word === "this" || word === "super" ? (C.this ?? C.type) : C.keyword; // yellow, like One Dark Pro in VS Code
       else if (!afterMember && LITERALS.has(word)) color = C.literal;
       else if (inImport) color = C.variable;                                  // VS Code paints every imported name red
       else if (after === "(" || (after === "=" && src[nextNonSpace(j) + 1] === ">" ) || (src[j] === "<" && /^[a-z]/.test(word) && !afterMember && /[A-Za-z_$]/.test(src[j + 1] ?? ""))) color = /^[A-Z]/.test(word) && prev?.text === "new" ? C.type : C.func;
