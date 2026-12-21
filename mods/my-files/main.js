@@ -147,6 +147,9 @@ export default class Files extends View {
     cx.timer.every(1500, cx => this.syncOpenFile(cx));
     // Unsaved edits, for the dot on the tab bar's Files button (my-sheet-tabs). Written only when it changes.
     cx.timer.every(250, () => { const d = Boolean(this.dirty); if (Boolean(shared("files.dirty")) !== d) setShared("files.dirty", d); });
+    // A path Cmd+clicked in a terminal (link.js): opened here, at its line.
+    this.openReqAt = 0;
+    cx.timer.every(100, cx => this.takeOpenRequest(cx));
     // The file list's own rounded scrollbar: show it while it scrolls, then fade it.
     this.treeScroll = ScrollHandle.new(); this.treeBars = new AutoBars(); this.treeCount = 0;
     cx.timer.every(50, cx => { if (!this.file && this.treeBars.tick(this.treeScroll.offset().y)) cx.notify(); });
@@ -211,6 +214,39 @@ export default class Files extends View {
     out.sort((a, b) => b[0] - a[0]);
     this.hits = out.slice(0, 2000).map(x => x[1]);
     this.hit = 0;
+  }
+
+  // link.js's request: a file (at a line) or a folder under the open folder. Kept a few seconds,
+  // until this view knows its folder (the panel may only just have started).
+  takeOpenRequest(cx) {
+    const req = shared("files.openRequest");
+    if (!req || req.at <= this.openReqAt) return;
+    if (Date.now() - req.at > 8000) { this.openReqAt = req.at; return; }
+    const root = this.root;
+    if (!root || this.on) return;
+    const prefix = root.endsWith("/") ? root : root + "/";
+    if (!req.path.startsWith(prefix)) return; // waiting for the folder to follow the clicked terminal
+    this.openReqAt = req.at;
+    const rel = req.path.slice(prefix.length);
+    if (req.dir) { this.revealFolder(rel, cx); cx.notify(); return; }
+    this.lineRequest = req.line ? { path: rel, line: req.line, column: req.column } : null;
+    if (this.file === rel) { if (this.lineRequest) { this.lineRequest = null; this.revealLine(req, cx); } }
+    else { this.focusOpened = rel; this.go(rel, cx); }
+    cx.notify();
+  }
+
+  // Puts the cursor on a 1-based line (and column) and scrolls it into view, a few lines from the top.
+  async revealLine({ line, column }, cx) {
+    const ed = this.ed;
+    if (!ed || this.mode !== "view") return;
+    for (let i = 0; i < 20 && !(ed.viewH && ed.lh); i++) await cx.sleep(30);
+    if (this.ed !== ed) return;
+    const l = Math.max(0, Math.min(ed.lines.length - 1, line - 1));
+    ed.anchor = null; ed.goal = null;
+    ed.cursor = { line: l, col: Math.max(0, Math.min(ed.lines[l].length, (column ?? 1) - 1)) };
+    const view = ed.layout(), count = view ? view.rows.length : ed.lines.length;
+    ed.scrollToRow(Math.max(0, ed.viewIndex(l) - 5), count);
+    ed.focus.focus(); cx.notify();
   }
 
   // The my-files.search command: shows the Files tree and puts the keyboard in the search.
@@ -754,6 +790,9 @@ export default class Files extends View {
         this.code.on("change", (_e, cx) => { const d = this.code.value() !== this.original; if (d !== this.dirty) { this.dirty = d; cx.notify(); } });
       } catch { if (this.file === path && this.current(context)) this.fileError = tr("cannotPreviewFile"); }
       finally { cx.notify(); }
+      // Opened from a terminal link with a line: go there once it is drawn.
+      const want = this.lineRequest;
+      if (want && want.path === path && this.file === path) { this.lineRequest = null; this.focusOpened = null; await this.revealLine(want, cx); return; }
       // Opened from the search: put the keyboard in the file once it is drawn.
       if (this.focusOpened === path) {
         this.focusOpened = null;
