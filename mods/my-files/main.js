@@ -2,7 +2,7 @@
 import { View, div, svg, image, uniform_list } from "gpui-kit";
 import { CodeEditor } from "./editor.js";
 import { highlight, JS_EXTS, ONE_DARK, declaredFunctions, importedNames, supported, langOf } from "./highlight.js";
-import { v_flex, h_flex, Editor, EditorState, Scrollbar, ScrollHandle, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, Scrollbar, ScrollHandle, InputState, Input, TextView } from "gpui-base";
 import { AutoBars } from "./scrollbar.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import { iconButton, conflictBanner, isSaveConflict, confirmDialog } from "./ui.js";
@@ -727,7 +727,7 @@ export default class Files extends View {
     this.crumbMenu = false; this.conflict = false;
     this.merge?.release(); this.merge = null;
     this.code?.release(); this.code = null; this.ed?.release(); this.ed = null; this.file = path; this.fileError = null;
-    this.original = null; this.dirty = false; this.truncated = false; this.mode = "edit"; this.lines = null;
+    this.original = null; this.dirty = false; this.truncated = false; this.mode = "edit"; this.lines = null; this.preview = false;
     if (!path || !cx) return;
     const context = this.context, root = this.root, on = this.on;
     cx.spawn(async cx => {
@@ -1097,6 +1097,17 @@ export default class Files extends View {
     this.updateDirty(); cx.notify();
   }
 
+  // Markdown files (README.md…) can be read rendered, like VS Code's preview.
+  canPreview() { return Boolean(this.file && this.code && !this.merge && /\.(md|markdown|mdx)$/i.test(this.file)); }
+
+  // The preview shows the text being edited, unsaved changes included.
+  markdownPreview(t) {
+    const text = this.ed && this.mode === "view" ? this.ed.value() : this.code?.value() ?? "";
+    return div().id("files-preview-area").flex_1().min_h(0).relative().overflow_hidden().bg(t.background)
+      .child(div().absolute().inset_0().px(24).py(16).text_size(14).text_color(t.foreground)
+        .child(TextView.markdown(`files-md-${this.file}`, text).selectable(true).scrollable(true).size_full()));
+  }
+
   viewer(t, font) {
     return this.ed.render(t, font, this.viewColors(), this.fns ?? new Set(), { onSave: cx => this.save(cx) });
   }
@@ -1120,7 +1131,7 @@ export default class Files extends View {
     const t = theme();
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
-    return v_flex().id("files").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+    return v_flex().id("files").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(settings().font_size ?? 13)
       .track_focus(this.treeFocus)
       .on_size_change((s, cx) => { const z = settings().zoom || 1; this.panelW = s.width / z; this.panelH = s.height / z; })
       .on_key_down((e, cx) => { if (this.treeKey(e, cx)) cx.stop_propagation(); })
@@ -1151,6 +1162,9 @@ export default class Files extends View {
           .child(iconButton("files-expand", "expand-all", tr("expandFolders"), t, cx => this.expandAll(cx), !this.expanding))
           .child(iconButton("files-collapse", "collapse-all", tr("collapseFolders"), t, cx => this.collapseAll(cx)))))
         .when(Boolean(this.file), el => el.child(this.breadcrumb(t)))
+        // Markdown: VS Code's "Open Preview" / back to the source.
+        .when(this.canPreview(), el => el.child(iconButton("files-preview", this.preview ? "code" : "preview",
+          this.preview ? tr("showSource") : tr("openPreview"), t, cx => { this.preview = !this.preview; cx.notify(); })))
         .when(Boolean(this.code) && this.dirty, el => el.child(div().id("files-save").flex_none().px(8).py(2).rounded(6).cursor_pointer().bg(t.hover).text_size(12)
           .on_click((_e, cx) => { this.save(cx); }).child(this.saving ? tr("saving") : tr("save"))))
         .when(Boolean(this.file) && !this.on, el => el.child(div().id("files-vscode").flex_none().px(8).py(2).rounded(6).cursor_pointer().hover(s => s.bg(t.hover)).text_size(12).text_color(t.muted)
@@ -1159,6 +1173,8 @@ export default class Files extends View {
       .when(!this.file, el => el.child(this.query.trim() ? this.filteredTree(t) : this.tree(t)))
       .when(Boolean(this.file), el => el.child(this.merge
         ? this.merge.render(t, settings(), this.viewColors())
+        : this.preview && this.canPreview()
+        ? this.markdownPreview(t)
         : this.code && this.ed && this.mode === "view"
         ? this.viewer(t, font)
         : this.code

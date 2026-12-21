@@ -26,8 +26,8 @@
       "language": "en"
     }
   },
-  "font_size": 13,
+  "font_size": 12,
   "font": "JetBrains Mono",
-  "font_weight": 500,
+  "font_weight": 400,
   "font_weight_bold": 700
 }

@@ -956,7 +956,7 @@ export default class Changes extends View {
     if (this.edit && this.edit.path !== this.open && !this.edit.dirty) { this.edit.ed.release(); this.edit = null; }
     const bare = props()?.bare === true;
     const listRows = this.tree().rows; this.listCount = listRows.length;
-    return v_flex().id("changes").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+    return v_flex().id("changes").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(settings().font_size ?? 13)
       // Mouse buttons are swapped on purpose: back opens the next file, forward the previous one.
       .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.goForward(cx); })
       .on_mouse_down("forward", (_e, cx) => { cx.stop_propagation(); this.goBack(cx); })
